@@ -284,4 +284,48 @@ struct BrokerCommandDecodeTests {
             )
         }
     }
+
+    @Test
+    func stage2aRequiredFieldsRejected() {
+        #expect(throws: BrokerValidationError.self) {
+            _ = try BrokerCommand.decode(command: "memory_get", arguments: [:])
+        }
+        #expect(throws: BrokerValidationError.self) {
+            _ = try BrokerCommand.decode(command: "markdown_sync", arguments: [:])
+        }
+        #expect(throws: BrokerValidationError.self) {
+            _ = try BrokerCommand.decode(command: "entity_upsert", arguments: [:])
+        }
+        #expect(throws: BrokerValidationError.self) {
+            _ = try BrokerCommand.decode(command: "entity_resolve", arguments: [:])
+        }
+        #expect(throws: BrokerValidationError.self) {
+            _ = try BrokerCommand.decode(command: "fact_retract", arguments: [:])
+        }
+        #expect(throws: BrokerValidationError.self) {
+            _ = try BrokerCommand.decode(
+                command: "stats",
+                arguments: ["session_id": .string("not-a-uuid")]
+            )
+        }
+    }
+
+    @Test
+    func entityResolveRejectsOutOfRangeLimit() {
+        #expect(throws: BrokerValidationError.self) {
+            _ = try BrokerCommand.decode(
+                command: "entity_resolve",
+                arguments: ["alias": .string("Wax"), "limit": .int(0)]
+            )
+        }
+        #expect(throws: BrokerValidationError.self) {
+            _ = try BrokerCommand.decode(
+                command: "entity_resolve",
+                arguments: [
+                    "alias": .string("Wax"),
+                    "limit": .int(Int64(BrokerLimits.maxEntityResolveLimit) + 1),
+                ]
+            )
+        }
+    }
 }

@@ -4437,7 +4437,7 @@ func brokerKnowledgeCaptureStagesMemoryBeforeGraphWrites() throws {
         encoding: .utf8
     )
     let start = try #require(source.range(of: "func knowledgeCapture(arguments: [String: AgentBrokerValue])"))
-    let end = try #require(source[start.upperBound...].range(of: "func stats() async throws -> AgentBrokerValue"))
+    let end = try #require(source[start.upperBound...].range(of: "func stats(_ command: BrokerCommand.Stats"))
     let body = source[start.lowerBound..<end.lowerBound]
 
     let remember = try #require(body.range(of: "try await longTermMemory.remember(content, metadata: metadata)"))
