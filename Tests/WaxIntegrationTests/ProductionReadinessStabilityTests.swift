@@ -101,6 +101,7 @@ final class ProductionReadinessStabilityTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
 
         let wax = try await Wax.create(at: url)
+        let engineStore = UnifiedSearchEngineStore()
         let text = try await wax.enableTextSearch()
         let vector = searchMode.usesVector
             ? try await wax.enableVectorSearch(dimensions: 2, preference: .cpuOnly)
@@ -147,7 +148,7 @@ final class ProductionReadinessStabilityTests: XCTestCase {
             case .recall:
                 guard ingestCount > 0 else { continue }
                 let start = clock.now
-                let response = try await wax.search(
+                let response = try await wax.searchWithEngineStore(
                     SearchRequest(
                         query: searchMode.usesText ? step.payload : nil,
                         embedding: searchMode.usesVector ? Self.deterministicEmbedding(for: step.payload) : nil,
@@ -155,7 +156,8 @@ final class ProductionReadinessStabilityTests: XCTestCase {
                         mode: searchMode.searchMode,
                         topK: 8,
                         nowMs: Int64(Date().timeIntervalSince1970 * 1000)
-                    )
+                    ),
+                    engineStore: engineStore
                 )
                 vectorSourceHits += response.results.filter { $0.sources.contains(.vector) }.count
                 let elapsed = clock.now - start
