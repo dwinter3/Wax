@@ -3151,6 +3151,16 @@ extension AgentBrokerService {
 
     static func ensurePrivateDirectory(_ url: URL) throws {
         let fileManager = FileManager.default
+        var isDirectory: ObjCBool = false
+        // The store may sit directly under a caller-owned or sandbox-provided
+        // directory. Harden directories Wax creates, but never chmod an
+        // existing parent that the caller owns.
+        if fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) {
+            guard isDirectory.boolValue else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            return
+        }
         try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
         try fileManager.setAttributes(
             [.posixPermissions: NSNumber(value: Int16(0o700))],
