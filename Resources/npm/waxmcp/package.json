@@ -1,6 +1,6 @@
 {
   "name": "waxmcp",
-  "version": "0.1.37",
+  "version": "0.1.37-cmux.1",
   "description": "Shared memory runtime for AI agents. One local .wax store shared by your whole agent team over MCP.",
   "keywords": [
     "agent-memory",
@@ -14,7 +14,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/christopherkarani/Wax.git"
+    "url": "git+https://github.com/dwinter3/Wax.git"
   },
   "os": [
     "darwin"
@@ -34,10 +34,12 @@
     "plugins",
     "scripts",
     "skills",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=18"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }
