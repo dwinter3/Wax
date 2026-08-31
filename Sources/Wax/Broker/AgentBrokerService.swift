@@ -15,6 +15,7 @@ package actor AgentBrokerService {
     let enableAccessStatsScoring: Bool
     let scopeContext: MemoryScopeContext
     let promotionSettings: BrokerPromotionSettings
+    let purgeSessionsOnEnd: Bool
     let embeddingRequest: EmbeddingOpenRequest
     let readiness: EmbeddingReadiness
     let factoryOverride: (@Sendable () async throws -> any EmbeddingProvider)?
@@ -34,6 +35,7 @@ package actor AgentBrokerService {
         noEmbedder: Bool,
         embedderChoice: String,
         requireVector: Bool,
+        purgeSessionsOnEnd: Bool = false,
         enableAccessStatsScoring: Bool = true,
         embedderTuning: CommandLineEmbedderRuntimeTuning = .fromEnvironment(),
         embedderOverride: (any EmbeddingProvider)? = nil,
@@ -45,6 +47,7 @@ package actor AgentBrokerService {
         self.sessionRootURL = URL(fileURLWithPath: AgentBrokerPathing.expandPath(sessionRootPath)).standardizedFileURL
         self.noEmbedder = noEmbedder
         self.requireVector = requireVector
+        self.purgeSessionsOnEnd = purgeSessionsOnEnd
         self.embedderChoice = embedderChoice
         self.embedderTuning = embedderTuning
         self.enableAccessStatsScoring = enableAccessStatsScoring

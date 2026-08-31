@@ -7,7 +7,11 @@ enum ToolSchemas {
         tools(structuredMemoryEnabled: true)
     }
 
-    static func tools(structuredMemoryEnabled: Bool) -> [Tool] {
+    static func tools(
+        structuredMemoryEnabled: Bool,
+        accessPolicy: WaxMCPAccessPolicy = .unrestricted
+    ) -> [Tool] {
+        _ = accessPolicy
         var tools: [Tool] = [
         Tool(
             name: "memory_append",

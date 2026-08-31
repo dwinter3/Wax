@@ -32,12 +32,14 @@ enum WaxMCPTools {
         params: CallTool.Parameters,
         brokerConfiguration: AgentBrokerConfiguration,
         structuredMemoryEnabled: Bool = true,
-        sessionHint: MCPClientSessionHint? = nil
+        sessionHint: MCPClientSessionHint? = nil,
+        accessPolicy: WaxMCPAccessPolicy = .unrestricted
     ) async -> CallTool.Result {
         await executeCall(
             params: params,
             structuredMemoryEnabled: structuredMemoryEnabled,
-            sessionHint: sessionHint
+            sessionHint: sessionHint,
+            accessPolicy: accessPolicy
         ) { request in
             try await AgentBrokerClient.perform(
                 request: request,
@@ -51,12 +53,14 @@ enum WaxMCPTools {
     static func handleCall(
         params: CallTool.Parameters,
         broker: AgentBrokerService,
-        structuredMemoryEnabled: Bool = true
+        structuredMemoryEnabled: Bool = true,
+        accessPolicy: WaxMCPAccessPolicy = .unrestricted
     ) async -> CallTool.Result {
         await executeCall(
             params: params,
             structuredMemoryEnabled: structuredMemoryEnabled,
-            sessionHint: nil
+            sessionHint: nil,
+            accessPolicy: accessPolicy
         ) { request in
             await broker.handle(request)
         }
@@ -66,9 +70,11 @@ enum WaxMCPTools {
         params: CallTool.Parameters,
         structuredMemoryEnabled: Bool,
         sessionHint: MCPClientSessionHint?,
+        accessPolicy: WaxMCPAccessPolicy,
         perform: (AgentBrokerRequest) async throws -> AgentBrokerResponse
     ) async -> CallTool.Result {
         do {
+            _ = accessPolicy
             if let migration = migratedName(for: params.name) {
                 return errorResult(
                     message: "tool '\(params.name)' has been renamed to '\(migration)'",

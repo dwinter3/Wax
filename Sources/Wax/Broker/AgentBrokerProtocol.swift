@@ -307,13 +307,19 @@ package enum AgentBrokerPathing {
     package static let defaultSessionRootPath = "~/.local/share/waxmcp/sessions"
     private static let unixSocketPathByteLimit = 100
 
-    package static func expandPath(_ raw: String) -> String {
+    package static func expandPath(
+        _ raw: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        _ = environment
         let expanded = (raw as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded).standardizedFileURL.path
     }
 
-    package static func brokerSocketRoot() -> URL {
-        let env = ProcessInfo.processInfo.environment
+    package static func brokerSocketRoot(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let env = environment
         if let raw = env["WAX_BROKER_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
             return URL(fileURLWithPath: expandPath(raw), isDirectory: true)
