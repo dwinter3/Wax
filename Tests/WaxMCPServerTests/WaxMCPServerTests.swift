@@ -8264,35 +8264,20 @@ struct WaxMCPProcessTests {
             ],
             timeout: 20
         )
-        _ = try await harness.callTool(
-            id: 32,
-            name: "session_end",
-            arguments: ["session_id": lockedSessionID],
-            timeout: 20
+        // Keep the broker-managed session active so its store is genuinely locked. Ended
+        // MCP sessions are intentionally purged, so they cannot serve as corpus fixtures.
+        let unlockedSessionID = UUID().uuidString.lowercased()
+        let unlockedStoreURL = harness.brokerSessionRootURL
+            .appendingPathComponent("\(unlockedSessionID).wax")
+        try await writeSessionStore(
+            at: unlockedStoreURL,
+            documents: [
+                (
+                    "UNLOCKED_CORPUS_MATCH offline session note",
+                    ["session_id": unlockedSessionID]
+                )
+            ]
         )
-
-        let unlockedSessionStart = try await harness.callTool(id: 33, name: "session_start", arguments: [:], timeout: 20)
-        let unlockedSessionID = try requireString(try parseToolTextJSON(fromResponseLine: unlockedSessionStart), key: "session_id")
-        _ = try await harness.callTool(
-            id: 34,
-            name: "remember",
-            arguments: [
-                "content": "UNLOCKED_CORPUS_MATCH broker-managed session note",
-                "session_id": unlockedSessionID,
-            ],
-            timeout: 20
-        )
-        _ = try await harness.callTool(
-            id: 35,
-            name: "session_end",
-            arguments: ["session_id": unlockedSessionID],
-            timeout: 20
-        )
-
-        let lockedStoreURL = harness.brokerSessionRootURL
-            .appendingPathComponent("\(lockedSessionID).wax")
-        let lockHolder = try await openTextOnlyMemory(at: lockedStoreURL, structuredMemoryEnabled: false)
-        defer { Task { try? await lockHolder.close() } }
 
         let corpusSearch = try await harness.callTool(
             id: 36,
