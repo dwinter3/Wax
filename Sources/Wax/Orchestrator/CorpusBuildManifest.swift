@@ -74,6 +74,10 @@ package enum CorpusBuildManifestStore {
         let manifestURL = manifestURL(for: targetStoreURL)
         let data = try encoder.encode(manifest)
         try data.write(to: manifestURL, options: .atomic)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o600))],
+            ofItemAtPath: manifestURL.path
+        )
     }
 
     package static func delete(for targetStoreURL: URL) throws {

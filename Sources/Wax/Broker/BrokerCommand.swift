@@ -249,6 +249,8 @@ package enum BrokerCommand: Sendable, Equatable {
         package var rebuild: Bool
         package var mode: SearchMode
         package var topK: Int
+        package var project: String?
+        package var repo: String?
     }
 
     /// Validates the argument surface and decodes a typed command.
@@ -788,7 +790,9 @@ extension BrokerCommand.CorpusSearch {
                 modeRaw: modeRaw,
                 alpha: try args.optionalDouble("alpha")
             ),
-            topK: topK
+            topK: topK,
+            project: BrokerCommand.normalizedOrNil(try args.optionalString("project")),
+            repo: BrokerCommand.normalizedOrNil(try args.optionalString("repo"))
         )
     }
 }

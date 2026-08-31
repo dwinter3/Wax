@@ -144,7 +144,10 @@ actor MCPHTTPApplication {
     }
 
     func handleHTTPRequest(_ request: HTTPRequest) async -> HTTPResponse {
-        if HTTPAuthPolicy.requiresAuthentication(host: configuration.host),
+        if HTTPAuthPolicy.requiresAuthentication(
+            host: configuration.host,
+            configuredToken: configuration.authToken
+        ),
            !HTTPAuthPolicy.isAuthorized(
                requestToken: request.header("authorization"),
                configuredToken: configuration.authToken
@@ -440,6 +443,13 @@ enum HTTPAuthPolicy {
         default:
             return true
         }
+    }
+
+    /// A configured token is an explicit security boundary even on loopback.
+    /// Off-loopback listeners continue to require authentication regardless of
+    /// whether a token has been configured yet.
+    static func requiresAuthentication(host rawHost: String, configuredToken: String?) -> Bool {
+        normalizedToken(configuredToken) != nil || requiresAuthentication(host: rawHost)
     }
 
     static func normalizedToken(_ token: String?) -> String? {

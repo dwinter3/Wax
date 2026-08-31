@@ -139,6 +139,11 @@ package enum SessionReclaim {
         var tombstone = manifest
         tombstone.status = .ended
         tombstone.storePath = ""
+        tombstone.eventLogPath = ""
+        tombstone.latestSummary = nil
+        tombstone.latestHandoff = nil
+        tombstone.harvestError = nil
+        tombstone.reclaimAfterMs = nil
         tombstone.reclaimedAtMs = nowMs
         tombstone.updatedAtMs = nowMs
         tombstone.brokerLeaseOwnerID = nil

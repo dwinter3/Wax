@@ -30,6 +30,12 @@ struct DaemonCommand: AsyncParsableCommand {
     @Option(name: .customLong("idle-timeout-secs"), help: "Exit after this many idle seconds in socket mode")
     var idleTimeoutSeconds = 300.0
 
+    @Flag(
+        name: .customLong("purge-sessions-on-end"),
+        help: "Delete ended session scratch stores and payload-bearing event logs after harvest"
+    )
+    var purgeSessionsOnEnd = false
+
     func runAsync() async throws {
         let service = try await AgentBrokerService(
             storePath: store.storePath,
@@ -40,6 +46,7 @@ struct DaemonCommand: AsyncParsableCommand {
             noEmbedder: store.noEmbedder,
             embedderChoice: store.embedder.rawValue,
             requireVector: store.requireVector,
+            purgeSessionsOnEnd: purgeSessionsOnEnd,
             enableAccessStatsScoring: featureFlagEnabled(
                 "WAX_MCP_FEATURE_ACCESS_STATS",
                 default: true

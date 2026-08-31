@@ -140,6 +140,9 @@ package enum AgentBrokerClient {
         if configuration.requireVector {
             process.arguments?.append("--require-vector")
         }
+        if configuration.purgeSessionsOnEnd {
+            process.arguments?.append("--purge-sessions-on-end")
+        }
         process.environment = ProcessInfo.processInfo.environment
 
         // Keep stdin and stdout on separate descriptors. Foundation may close a

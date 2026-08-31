@@ -156,7 +156,7 @@ package final class FDFile {
 
     /// Create a new file (truncates if exists).
     package static func create(at url: URL) throws -> FDFile {
-        let fd = try openFile(at: url, flags: O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, mode: mode_t(0o644))
+        let fd = try openFile(at: url, flags: O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, mode: mode_t(0o600))
         return FDFile(fd: fd, url: url)
     }
 
