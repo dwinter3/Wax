@@ -233,6 +233,7 @@ package enum BrokerSessionPersistence {
     package static func saveManifest(_ manifest: BrokerSessionManifest, to url: URL) throws {
         let data = try encoder.encode(manifest)
         try data.write(to: url, options: .atomic)
+        try setPrivateFilePermissions(at: url)
     }
 
     package static func loadManifest(at url: URL) throws -> BrokerSessionManifest {
@@ -276,12 +277,21 @@ package enum BrokerSessionPersistence {
         let line = try encoder.encode(event) + Data([0x0A])
         if !FileManager.default.fileExists(atPath: url.path) {
             try line.write(to: url, options: .withoutOverwriting)
+            try setPrivateFilePermissions(at: url)
             return
         }
         let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
         try handle.seekToEnd()
         try handle.write(contentsOf: line)
+        try setPrivateFilePermissions(at: url)
+    }
+
+    private static func setPrivateFilePermissions(at url: URL) throws {
+        try FileManager.default.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o600))],
+            ofItemAtPath: url.path
+        )
     }
 
     package static func loadEvents(from url: URL) throws -> [BrokerSessionEvent] {

@@ -8,12 +8,16 @@ enum WaxMCPTools {
     static func register(
         on server: Server,
         brokerConfiguration: AgentBrokerConfiguration,
-        structuredMemoryEnabled: Bool
+        structuredMemoryEnabled: Bool,
+        accessPolicy: WaxMCPAccessPolicy = .unrestricted
     ) async {
         let sessionHint = MCPClientSessionHint()
         _ = await server.withMethodHandler(ListTools.self) { _ in
             ListTools.Result(
-                tools: ToolSchemas.tools(structuredMemoryEnabled: structuredMemoryEnabled),
+                tools: ToolSchemas.tools(
+                    structuredMemoryEnabled: structuredMemoryEnabled,
+                    accessPolicy: accessPolicy
+                ),
                 nextCursor: nil
             )
         }
@@ -23,7 +27,8 @@ enum WaxMCPTools {
                 params: params,
                 brokerConfiguration: brokerConfiguration,
                 structuredMemoryEnabled: structuredMemoryEnabled,
-                sessionHint: sessionHint
+                sessionHint: sessionHint,
+                accessPolicy: accessPolicy
             )
         }
     }
@@ -74,7 +79,6 @@ enum WaxMCPTools {
         perform: (AgentBrokerRequest) async throws -> AgentBrokerResponse
     ) async -> CallTool.Result {
         do {
-            _ = accessPolicy
             if let migration = migratedName(for: params.name) {
                 return errorResult(
                     message: "tool '\(params.name)' has been renamed to '\(migration)'",
@@ -82,10 +86,25 @@ enum WaxMCPTools {
                 )
             }
 
-            try validateToolAvailability(name: params.name, structuredMemoryEnabled: structuredMemoryEnabled)
-            try validateArgumentSurface(name: params.name, arguments: params.arguments)
-
             var forwarded = params.arguments ?? [:]
+            guard let canonicalName = AgentBrokerCommandSurface.canonicalCommand(for: params.name) else {
+                throw ToolValidationError.invalid("Unknown tool '\(params.name)'.")
+            }
+            guard accessPolicy.allows(canonicalToolName: canonicalName) else {
+                return forbiddenResult(toolName: params.name, reason: "capability is not granted to role \(accessPolicy.role.rawValue)")
+            }
+            if let denied = applyAccessPolicy(
+                accessPolicy,
+                canonicalName: canonicalName,
+                arguments: &forwarded,
+                sessionHint: sessionHint
+            ) {
+                return denied
+            }
+
+            try validateToolAvailability(name: params.name, structuredMemoryEnabled: structuredMemoryEnabled)
+            try validateArgumentSurface(name: params.name, arguments: forwarded)
+
             if let oversize = contentLimitError(name: params.name, arguments: forwarded) {
                 return oversize
             }
@@ -167,6 +186,110 @@ private extension WaxMCPTools {
         "session_start", "session_open", "remember", "memory_append", "knowledge_capture",
         "markdown_export", "recall",
     ]
+
+    static func forbiddenResult(toolName: String, reason: String) -> CallTool.Result {
+        errorResult(
+            message: "forbidden: tool '\(toolName)' \(reason)",
+            code: "forbidden"
+        )
+    }
+
+    /// Applies immutable server-owned scope before ordinary validation. A
+    /// malformed or conflicting authority argument must fail closed rather
+    /// than reaching the broker under a caller-selected identity.
+    static func applyAccessPolicy(
+        _ policy: WaxMCPAccessPolicy,
+        canonicalName: String,
+        arguments: inout [String: Value],
+        sessionHint: MCPClientSessionHint?
+    ) -> CallTool.Result? {
+        guard policy.role != .unrestricted else { return nil }
+
+        if case .string(let scope)? = arguments["scope"],
+           scope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "global",
+           !policy.allowGlobalRecall {
+            return forbiddenResult(toolName: canonicalName, reason: "cannot widen recall to global scope")
+        }
+
+        if let project = policy.boundProject,
+           let denied = applyStringBinding(
+               key: "project",
+               value: project,
+               canonicalName: canonicalName,
+               arguments: &arguments
+           ) {
+            return denied
+        }
+        if let repo = policy.boundRepo,
+           let denied = applyStringBinding(
+               key: "repo",
+               value: repo,
+               canonicalName: canonicalName,
+               arguments: &arguments
+           ) {
+            return denied
+        }
+
+        let effectiveSessionID = policy.boundSessionID ?? sessionHint?.current().flatMap(UUID.init(uuidString:))
+        if let sessionID = effectiveSessionID {
+            if canonicalName == "session_start" || canonicalName == "session_open" {
+                return forbiddenResult(
+                    toolName: canonicalName,
+                    reason: "cannot replace standing session \(sessionID.uuidString)"
+                )
+            }
+            if AgentBrokerCommandSurface.allowedArguments(for: canonicalName)?.contains("session_id") == true {
+                let expected = sessionID.uuidString
+                if let supplied = arguments["session_id"] {
+                    guard case .string(let raw) = supplied,
+                          raw.caseInsensitiveCompare(expected) == .orderedSame else {
+                        return forbiddenResult(
+                            toolName: canonicalName,
+                            reason: "cannot target a session other than \(expected)"
+                        )
+                    }
+                } else {
+                    arguments["session_id"] = .string(expected)
+                }
+            }
+        } else if Self.ownershipRequiredTools.contains(canonicalName) {
+            return forbiddenResult(
+                toolName: canonicalName,
+                reason: "requires a server-bound or MCP-owned standing session"
+            )
+        }
+        return nil
+    }
+
+    static let ownershipRequiredTools: Set<String> = [
+        "session_resume",
+        "session_end",
+        "session_close",
+        "session_synthesize",
+        "handoff",
+    ]
+
+    static func applyStringBinding(
+        key: String,
+        value: String,
+        canonicalName: String,
+        arguments: inout [String: Value]
+    ) -> CallTool.Result? {
+        guard AgentBrokerCommandSurface.allowedArguments(for: canonicalName)?.contains(key) == true else {
+            return nil
+        }
+        if let supplied = arguments[key] {
+            guard case .string(let raw) = supplied,
+                  raw.trimmingCharacters(in: .whitespacesAndNewlines) == value else {
+                return forbiddenResult(
+                    toolName: canonicalName,
+                    reason: "cannot override bound \(key) '\(value)'"
+                )
+            }
+        }
+        arguments[key] = .string(value)
+        return nil
+    }
 
     static func contentLimitError(name: String, arguments: [String: Value]) -> CallTool.Result? {
         guard case .string(let content)? = arguments["content"] else { return nil }

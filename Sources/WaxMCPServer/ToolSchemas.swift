@@ -11,7 +11,6 @@ enum ToolSchemas {
         structuredMemoryEnabled: Bool,
         accessPolicy: WaxMCPAccessPolicy = .unrestricted
     ) -> [Tool] {
-        _ = accessPolicy
         var tools: [Tool] = [
         Tool(
             name: "memory_append",
@@ -166,7 +165,12 @@ enum ToolSchemas {
             structuredMemoryEnabled || !AgentBrokerCommandSurface.requiresStructuredMemory(tool.name)
         })
 
-        return tools
+        return tools.filter { tool in
+            guard let canonical = AgentBrokerCommandSurface.canonicalCommand(for: tool.name) else {
+                return false
+            }
+            return accessPolicy.allows(canonicalToolName: canonical)
+        }
     }
 
     static let waxRemember: Value = objectSchema(
@@ -491,6 +495,14 @@ enum ToolSchemas {
                 "description": "Max hit count. Default: 10.",
                 "minimum": 1,
                 "maximum": 200,
+            ],
+            "project": [
+                "type": "string",
+                "description": "Project hard filter. Server policy may bind this value.",
+            ],
+            "repo": [
+                "type": "string",
+                "description": "Repository hard filter. Server policy may bind this value.",
             ],
         ],
         required: ["query"]

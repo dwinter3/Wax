@@ -64,8 +64,23 @@ struct WaxMCPServerCommand: ParsableCommand {
     @Option(name: .customLong("http-max-body-bytes"), help: "Maximum accepted HTTP request body size.")
     var httpMaxBodyBytes = 1_048_576
 
-    @Option(name: .customLong("http-auth-token"), help: "Bearer token required for non-loopback HTTP binds (fallback: WAX_MCP_HTTP_AUTH_TOKEN).")
+    @Option(name: .customLong("http-auth-token"), help: "Bearer token enforced whenever configured and required for non-loopback HTTP binds (fallback: WAX_MCP_HTTP_AUTH_TOKEN).")
     var httpAuthToken: String?
+
+    @Option(name: .customLong("access-role"), help: "MCP authority role: unrestricted, pod-lead, or delegate (fallback: WAX_MCP_ACCESS_ROLE).")
+    var accessRole = WaxMCPAccessRole.unrestricted.rawValue
+
+    @Option(name: .customLong("bound-project"), help: "Immutable project binding for pod-lead/delegate roles (fallback: WAX_MCP_BOUND_PROJECT).")
+    var boundProject: String?
+
+    @Option(name: .customLong("bound-repo"), help: "Optional immutable repository binding (fallback: WAX_MCP_BOUND_REPO).")
+    var boundRepo: String?
+
+    @Option(name: .customLong("bound-session-id"), help: "Optional immutable standing-session UUID (fallback: WAX_MCP_BOUND_SESSION_ID).")
+    var boundSessionID: String?
+
+    @Flag(name: .customLong("allow-global-recall"), help: "Permit global recall for a pod-lead role. Disabled by default.")
+    var allowGlobalRecall = false
 
     mutating func run() throws {
         signal(SIGPIPE, SIG_IGN)
@@ -109,6 +124,7 @@ struct WaxMCPServerCommand: ParsableCommand {
         )
 
         let currentExecutablePath = try resolveCurrentExecutablePath()
+        let accessPolicy = try normalizedAccessPolicy()
         let embedderTuning = CommandLineEmbedderRuntimeTuning.fromEnvironment()
         let brokerConfiguration = try AgentBrokerPathing.configuration(
             brokerExecutablePath: AgentBrokerPathing.resolveBrokerCLIPath(currentExecutablePath: currentExecutablePath),
@@ -117,6 +133,7 @@ struct WaxMCPServerCommand: ParsableCommand {
             embedderChoice: embedderChoice,
             noEmbedder: noEmbedder,
             requireVector: false,
+            purgeSessionsOnEnd: true,
             embedderTuning: embedderTuning
         )
         let brokerStarted = try await AgentBrokerClient.ensureAvailable(configuration: brokerConfiguration)
@@ -127,7 +144,10 @@ struct WaxMCPServerCommand: ParsableCommand {
             }
         }
 
-        let activeToolNames = ToolSchemas.tools(structuredMemoryEnabled: memoryConfig.enableStructuredMemory)
+        let activeToolNames = ToolSchemas.tools(
+            structuredMemoryEnabled: memoryConfig.enableStructuredMemory,
+            accessPolicy: accessPolicy
+        )
             .map(\.name)
 
         writeStderr(
@@ -135,6 +155,8 @@ struct WaxMCPServerCommand: ParsableCommand {
                 "transport=\(normalizedTransport) " +
                 "structuredMemory=\(memoryConfig.enableStructuredMemory) " +
                 "accessStatsScoring=\(memoryConfig.enableAccessStatsScoring) " +
+                "accessRole=\(accessPolicy.role.rawValue) " +
+                "boundProject=\(accessPolicy.boundProject ?? "none") " +
                 "licenseValidation=\(licenseEnabled) " +
                 "vectorSearch=\(!noEmbedder) " +
                 "embedder=\(noEmbedder ? "text-only" : embedderChoice.lowercased())"
@@ -149,7 +171,8 @@ struct WaxMCPServerCommand: ParsableCommand {
             let server = await makeServer(
                 version: serverVersion,
                 brokerConfiguration: brokerConfiguration,
-                structuredMemoryEnabled: structuredMemoryEnabled
+                structuredMemoryEnabled: structuredMemoryEnabled,
+                accessPolicy: accessPolicy
             )
             let signalSources = installSignalHandlers {
                 await server.stop()
@@ -184,7 +207,8 @@ struct WaxMCPServerCommand: ParsableCommand {
                     let server = await makeServer(
                         version: serverVersion,
                         brokerConfiguration: brokerConfiguration,
-                        structuredMemoryEnabled: structuredMemoryEnabled
+                        structuredMemoryEnabled: structuredMemoryEnabled,
+                        accessPolicy: accessPolicy
                     )
                     return server
                 }
@@ -206,7 +230,8 @@ struct WaxMCPServerCommand: ParsableCommand {
     private func makeServer(
         version: String,
         brokerConfiguration: AgentBrokerConfiguration,
-        structuredMemoryEnabled: Bool
+        structuredMemoryEnabled: Bool,
+        accessPolicy: WaxMCPAccessPolicy
     ) async -> Server {
         let server = Server(
             name: "wax-mcp",
@@ -218,7 +243,8 @@ struct WaxMCPServerCommand: ParsableCommand {
         await WaxMCPTools.register(
             on: server,
             brokerConfiguration: brokerConfiguration,
-            structuredMemoryEnabled: structuredMemoryEnabled
+            structuredMemoryEnabled: structuredMemoryEnabled,
+            accessPolicy: accessPolicy
         )
         return server
     }
@@ -233,6 +259,57 @@ struct WaxMCPServerCommand: ParsableCommand {
     private func normalizedHTTPAuthToken() -> String? {
         HTTPAuthPolicy.normalizedToken(httpAuthToken)
             ?? HTTPAuthPolicy.normalizedToken(ProcessInfo.processInfo.environment["WAX_MCP_HTTP_AUTH_TOKEN"])
+    }
+
+    private func normalizedAccessPolicy() throws -> WaxMCPAccessPolicy {
+        let environment = ProcessInfo.processInfo.environment
+        let rawRole = environment["WAX_MCP_ACCESS_ROLE"] ?? accessRole
+        let normalizedRole = rawRole.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let role = WaxMCPAccessRole(rawValue: normalizedRole) else {
+            throw MCP.MCPError.invalidRequest("access-role must be 'unrestricted', 'pod-lead', or 'delegate'")
+        }
+        if role == .unrestricted {
+            return .unrestricted
+        }
+
+        let project = normalizedOption(boundProject ?? environment["WAX_MCP_BOUND_PROJECT"])
+        guard let project else {
+            throw MCP.MCPError.invalidRequest("bound-project is required for pod-lead and delegate access roles")
+        }
+        let repo = normalizedOption(boundRepo ?? environment["WAX_MCP_BOUND_REPO"])
+        let rawSessionID = normalizedOption(boundSessionID ?? environment["WAX_MCP_BOUND_SESSION_ID"])
+        let sessionID: UUID?
+        if let rawSessionID {
+            guard let parsed = UUID(uuidString: rawSessionID) else {
+                throw MCP.MCPError.invalidRequest("bound-session-id must be a valid UUID")
+            }
+            sessionID = parsed
+        } else {
+            sessionID = nil
+        }
+
+        switch role {
+        case .unrestricted:
+            return .unrestricted
+        case .podLead:
+            return .podLead(
+                project: project,
+                repo: repo,
+                sessionID: sessionID,
+                allowGlobalRecall: allowGlobalRecall || featureFlagEnabled(
+                    "WAX_MCP_ALLOW_GLOBAL_RECALL",
+                    default: false
+                )
+            )
+        case .delegate:
+            return .delegate(project: project, repo: repo, sessionID: sessionID)
+        }
+    }
+
+    private func normalizedOption(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized.isEmpty ? nil : normalized
     }
 
     private func licenseValidationEnabled() -> Bool {

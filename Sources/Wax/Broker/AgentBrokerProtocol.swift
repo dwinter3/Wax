@@ -279,6 +279,7 @@ package struct AgentBrokerConfiguration: Sendable, Equatable {
     package let embedderChoice: String
     package let noEmbedder: Bool
     package let requireVector: Bool
+    package let purgeSessionsOnEnd: Bool
     package let embedderTuning: CommandLineEmbedderRuntimeTuning
 
     package init(
@@ -289,6 +290,7 @@ package struct AgentBrokerConfiguration: Sendable, Equatable {
         embedderChoice: String,
         noEmbedder: Bool,
         requireVector: Bool,
+        purgeSessionsOnEnd: Bool = false,
         embedderTuning: CommandLineEmbedderRuntimeTuning
     ) {
         self.brokerExecutablePath = brokerExecutablePath
@@ -298,6 +300,7 @@ package struct AgentBrokerConfiguration: Sendable, Equatable {
         self.embedderChoice = embedderChoice
         self.noEmbedder = noEmbedder
         self.requireVector = requireVector
+        self.purgeSessionsOnEnd = purgeSessionsOnEnd
         self.embedderTuning = embedderTuning
     }
 }
@@ -311,8 +314,16 @@ package enum AgentBrokerPathing {
         _ raw: String,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
-        _ = environment
-        let expanded = (raw as NSString).expandingTildeInPath
+        let expanded: String
+        if raw == "~" {
+            expanded = homeDirectory(environment: environment).path
+        } else if raw.hasPrefix("~/") {
+            expanded = homeDirectory(environment: environment)
+                .appendingPathComponent(String(raw.dropFirst(2)))
+                .path
+        } else {
+            expanded = (raw as NSString).expandingTildeInPath
+        }
         return URL(fileURLWithPath: expanded).standardizedFileURL.path
     }
 
@@ -322,11 +333,11 @@ package enum AgentBrokerPathing {
         let env = environment
         if let raw = env["WAX_BROKER_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
-            return URL(fileURLWithPath: expandPath(raw), isDirectory: true)
+            return URL(fileURLWithPath: expandPath(raw, environment: env), isDirectory: true)
         }
         if let raw = env["WAX_CLI_DAEMON_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
-            return URL(fileURLWithPath: expandPath(raw), isDirectory: true)
+            return URL(fileURLWithPath: expandPath(raw, environment: env), isDirectory: true)
         }
 
         #if os(iOS) || os(tvOS) || os(watchOS)
@@ -336,12 +347,20 @@ package enum AgentBrokerPathing {
             .appendingPathComponent("waxmcp", isDirectory: true)
             .appendingPathComponent("broker", isDirectory: true)
         #else
-        return FileManager.default.homeDirectoryForCurrentUser
+        return homeDirectory(environment: env)
             .appendingPathComponent(".local", isDirectory: true)
             .appendingPathComponent("share", isDirectory: true)
             .appendingPathComponent("waxmcp", isDirectory: true)
             .appendingPathComponent("broker", isDirectory: true)
         #endif
+    }
+
+    private static func homeDirectory(environment: [String: String]) -> URL {
+        if let raw = environment["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
     }
 
     package static func defaultSessionRoot() -> String {
@@ -405,6 +424,7 @@ package enum AgentBrokerPathing {
         embedderChoice: String,
         noEmbedder: Bool,
         requireVector: Bool = false,
+        purgeSessionsOnEnd: Bool = false,
         embedderTuning: CommandLineEmbedderRuntimeTuning = .fromEnvironment()
     ) throws -> AgentBrokerConfiguration {
         let expandedStore = expandPath(storePath)
@@ -413,7 +433,7 @@ package enum AgentBrokerPathing {
             sessionRootPath: sessionRootPath
         )
         let binaryIdentity = executableIdentity(path: brokerExecutablePath)
-        let key = "\(expandedStore)|\(expandedSessionRoot)|\(embedderChoice)|\(noEmbedder)|\(requireVector)|\(embedderTuning.brokerCacheKey)|\(binaryIdentity)"
+        let key = "\(expandedStore)|\(expandedSessionRoot)|\(embedderChoice)|\(noEmbedder)|\(requireVector)|\(purgeSessionsOnEnd)|\(embedderTuning.brokerCacheKey)|\(binaryIdentity)"
         let socketName = "\(stableHexHash(key)).sock"
         let preferredSocketRoot = socketRootPath.map { URL(fileURLWithPath: expandPath($0), isDirectory: true) } ?? brokerSocketRoot()
         let socketRoot = try usableSocketRoot(preferred: preferredSocketRoot, socketName: socketName)
@@ -427,6 +447,7 @@ package enum AgentBrokerPathing {
             embedderChoice: embedderChoice,
             noEmbedder: noEmbedder,
             requireVector: requireVector,
+            purgeSessionsOnEnd: purgeSessionsOnEnd,
             embedderTuning: embedderTuning
         )
     }

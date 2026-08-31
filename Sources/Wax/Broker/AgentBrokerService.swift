@@ -54,11 +54,8 @@ package actor AgentBrokerService {
         self.scopeContext = MemorySemantics.inferScopeContext()
         self.promotionSettings = BrokerPromotionSettings.fromEnvironment()
 
-        try FileManager.default.createDirectory(
-            at: longTermStoreURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try FileManager.default.createDirectory(at: sessionRootURL, withIntermediateDirectories: true)
+        try Self.ensurePrivateDirectory(longTermStoreURL.deletingLastPathComponent())
+        try Self.ensurePrivateDirectory(sessionRootURL)
 
         let corpusFileName = ".corpus-\(Self.stableHash(longTermStoreURL.path)).wax"
         self.corpusStoreURL = sessionRootURL.deletingLastPathComponent().appendingPathComponent(corpusFileName)
@@ -1149,7 +1146,8 @@ extension AgentBrokerService {
             return sessionEndPayload(.idle)
         }
         let result = try await virtualSessions.end(sessionID: target, afterFlush: makeHarvestCallback())
-        return sessionEndPayload(result, sessionID: target)
+        let reclaimed = try purgeEndedSessionIfConfigured(target)
+        return sessionEndPayload(result, sessionID: target, reclaimed: reclaimed)
     }
 
     /// Atomic handoff then end for one `session_id` (C6). Idempotent when already ended.
@@ -1163,13 +1161,15 @@ extension AgentBrokerService {
             if let status = try virtualSessions.persistedStatus(for: sessionID) {
                 if status == .ended {
                     let harvest = await harvestPersistedSession(sessionID: sessionID)
+                    let reclaimed = try purgeEndedSessionIfConfigured(sessionID)
                     return sessionClosePayload(
                         sessionID: sessionID,
                         ended: true,
                         alreadyEnded: true,
                         handoffFrameID: nil,
                         remainingActive: activeSessions.count,
-                        harvest: harvest
+                        harvest: harvest,
+                        reclaimed: reclaimed
                     )
                 }
             } else {
@@ -1190,14 +1190,33 @@ extension AgentBrokerService {
         try await recordHandoff(sessionID: sessionID, content: content)
         try await longTermMemory.flush()
         let result = try await virtualSessions.end(sessionID: sessionID, afterFlush: makeHarvestCallback())
+        let reclaimed = try purgeEndedSessionIfConfigured(sessionID)
         return sessionClosePayload(
             sessionID: sessionID,
             ended: result.ended,
             alreadyEnded: false,
             handoffFrameID: frameId,
             remainingActive: result.activeCount,
-            harvest: loadHarvestReport(sessionID: sessionID)
+            harvest: loadHarvestReport(sessionID: sessionID),
+            reclaimed: reclaimed
         )
+    }
+
+    private func purgeEndedSessionIfConfigured(_ sessionID: UUID) throws -> Bool {
+        guard purgeSessionsOnEnd else { return false }
+        let manifest = try BrokerSessionPersistence.loadManifest(
+            rootURL: sessionRootURL,
+            sessionID: sessionID
+        )
+        if manifest.reclaimedAtMs != nil || manifest.storePath.isEmpty {
+            return true
+        }
+        _ = try SessionReclaim.unlink(
+            manifest: manifest,
+            sessionRootURL: sessionRootURL,
+            nowMs: Self.nowMs()
+        )
+        return true
     }
 
     private func sessionClosePayload(
@@ -1936,6 +1955,8 @@ extension AgentBrokerService {
         let rebuild = command.rebuild
         let mode = command.mode
         let topK = command.topK
+        let project = command.project
+        let repo = command.repo
         let corpusNoEmbedder: Bool = switch mode {
         case .textOnly: true
         case .vectorOnly: false
@@ -1971,7 +1992,10 @@ extension AgentBrokerService {
         // Disk rebuild skips stores held under exclusive flock. Active sessions in this
         // broker process are still part of "broker-managed session history" and must be
         // searchable via the live MemoryOrchestrator already open for each session.
-        let corpusHits: [BrokerCorpusMergeHit] = execution.hits.map { hit in
+        let corpusHits: [BrokerCorpusMergeHit] = execution.hits.compactMap { hit in
+            guard Self.corpusMetadata(hit.metadata, matchesProject: project, repo: repo) else {
+                return nil
+            }
             let preview = agentFacingPreview(hit.previewText)
             let sourcePath = hit.metadata[BrokerCorpusMetadataKeys.sourceStorePath] ?? ""
             return BrokerCorpusMergeHit(
@@ -1999,7 +2023,10 @@ extension AgentBrokerService {
             frameFilter: nil,
             timeRange: nil
         )
-        let longTermHits: [BrokerCorpusMergeHit] = longTermExecution.hits.map { hit in
+        let longTermHits: [BrokerCorpusMergeHit] = longTermExecution.hits.compactMap { hit in
+            guard Self.corpusMetadata(hit.metadata, matchesProject: project, repo: repo) else {
+                return nil
+            }
             let preview = agentFacingPreview(hit.previewText)
             let storePath = longTermStoreURL.path
             var metadata = hit.metadata
@@ -2032,7 +2059,10 @@ extension AgentBrokerService {
                 frameFilter: nil,
                 timeRange: nil
             )
-            let group: [BrokerCorpusMergeHit] = sessionExecution.hits.map { hit in
+            let group: [BrokerCorpusMergeHit] = sessionExecution.hits.compactMap { hit in
+                guard Self.corpusMetadata(hit.metadata, matchesProject: project, repo: repo) else {
+                    return nil
+                }
                 let preview = agentFacingPreview(hit.previewText)
                 let storePath = state.storeURL.path
                 let metadata = BrokerCorpusHitMerge.annotateActiveSessionMetadata(
@@ -2097,6 +2127,8 @@ extension AgentBrokerService {
         return .object([
             "query": .string(query),
             "topK": .from(topK),
+            "project": .from(project),
+            "repo": .from(repo),
             "requested_mode": .string(execution.requestedMode.diagnosticsSummary),
             "effective_mode": .string(execution.effectiveMode.diagnosticsSummary),
             "query_embedding_state": .string(execution.queryEmbeddingState.rawValue),
@@ -3099,8 +3131,31 @@ extension AgentBrokerService {
         LayeredRecall.makeMemoryReference(horizon, sessionID: sessionID, frameID: frameID)
     }
 
+    static func corpusMetadata(
+        _ metadata: [String: String],
+        matchesProject project: String?,
+        repo: String?
+    ) -> Bool {
+        if let project, metadata[MemoryMetadataKeys.project] != project {
+            return false
+        }
+        if let repo, metadata[MemoryMetadataKeys.repo] != repo {
+            return false
+        }
+        return true
+    }
+
     static func nowMs() -> Int64 {
         Int64(Date().timeIntervalSince1970 * 1000)
+    }
+
+    static func ensurePrivateDirectory(_ url: URL) throws {
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+        try fileManager.setAttributes(
+            [.posixPermissions: NSNumber(value: Int16(0o700))],
+            ofItemAtPath: url.path
+        )
     }
 
     static func stableHash(_ text: String) -> String {
