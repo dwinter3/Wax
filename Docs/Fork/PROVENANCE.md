@@ -1,6 +1,6 @@
 # claude-mux fork provenance
 
-The `0.1.37-cmux.1` release line descends from the following immutable source:
+The `0.1.37-cmux.2` release line descends from the following immutable source:
 
 ```text
 upstream repository: https://github.com/christopherkarani/Wax.git
@@ -22,4 +22,3 @@ security properties were rechecked against the selected `0.1.37` base before
 fork implementation; all remained failing.
 
 No `latest` selector is an acceptable provenance or deployment input.
-

@@ -8,7 +8,7 @@ struct WaxCLI: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "wax-cli",
         abstract: "Wax developer CLI",
-        version: "0.1.37-cmux.1",
+        version: "0.1.37-cmux.2",
         subcommands: [
             RememberCommand.self,
             RecallCommand.self,
@@ -22,6 +22,7 @@ struct WaxCLI: ParsableCommand {
             KnowledgeCaptureCommand.self,
             CorpusSearchCommand.self,
             DaemonCommand.self,
+            StoreIdentityCommand.self,
             StatsCommand.self,
             CompactStoreCommand.self,
             MemoryMaintainCommand.self,

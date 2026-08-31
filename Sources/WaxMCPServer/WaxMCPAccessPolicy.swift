@@ -12,6 +12,7 @@ enum WaxMCPAccessRole: String, Sendable {
 /// replace them.
 struct WaxMCPAccessPolicy: Sendable, Equatable {
     var role: WaxMCPAccessRole
+    var boundPodID: String?
     var boundProject: String?
     var boundRepo: String?
     var boundSessionID: UUID?
@@ -19,6 +20,7 @@ struct WaxMCPAccessPolicy: Sendable, Equatable {
 
     static let unrestricted = WaxMCPAccessPolicy(
         role: .unrestricted,
+        boundPodID: nil,
         boundProject: nil,
         boundRepo: nil,
         boundSessionID: nil,
@@ -26,6 +28,7 @@ struct WaxMCPAccessPolicy: Sendable, Equatable {
     )
 
     static func podLead(
+        podID: String? = nil,
         project: String,
         repo: String? = nil,
         sessionID: UUID? = nil,
@@ -33,6 +36,7 @@ struct WaxMCPAccessPolicy: Sendable, Equatable {
     ) -> WaxMCPAccessPolicy {
         WaxMCPAccessPolicy(
             role: .podLead,
+            boundPodID: podID,
             boundProject: project,
             boundRepo: repo,
             boundSessionID: sessionID,
@@ -41,12 +45,14 @@ struct WaxMCPAccessPolicy: Sendable, Equatable {
     }
 
     static func delegate(
+        podID: String? = nil,
         project: String,
         repo: String? = nil,
         sessionID: UUID? = nil
     ) -> WaxMCPAccessPolicy {
         WaxMCPAccessPolicy(
             role: .delegate,
+            boundPodID: podID,
             boundProject: project,
             boundRepo: repo,
             boundSessionID: sessionID,
