@@ -6486,7 +6486,7 @@ private struct MCPTestDeterministicEmbedder: EmbeddingProvider, Sendable {
     }
 }
 
-private final class MCPServerProcessHarness: @unchecked Sendable {
+final class MCPServerProcessHarness: @unchecked Sendable {
     struct BootstrapResult {
         let initialize: String
         let toolsList: String?
