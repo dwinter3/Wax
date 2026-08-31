@@ -280,6 +280,7 @@ package struct AgentBrokerConfiguration: Sendable, Equatable {
     package let noEmbedder: Bool
     package let requireVector: Bool
     package let purgeSessionsOnEnd: Bool
+    package let storeIdentity: AgentBrokerStoreIdentityConfiguration?
     package let embedderTuning: CommandLineEmbedderRuntimeTuning
 
     package init(
@@ -291,6 +292,7 @@ package struct AgentBrokerConfiguration: Sendable, Equatable {
         noEmbedder: Bool,
         requireVector: Bool,
         purgeSessionsOnEnd: Bool = false,
+        storeIdentity: AgentBrokerStoreIdentityConfiguration? = nil,
         embedderTuning: CommandLineEmbedderRuntimeTuning
     ) {
         self.brokerExecutablePath = brokerExecutablePath
@@ -301,7 +303,24 @@ package struct AgentBrokerConfiguration: Sendable, Equatable {
         self.noEmbedder = noEmbedder
         self.requireVector = requireVector
         self.purgeSessionsOnEnd = purgeSessionsOnEnd
+        self.storeIdentity = storeIdentity
         self.embedderTuning = embedderTuning
+    }
+}
+
+package struct AgentBrokerStoreIdentityConfiguration: Sendable, Equatable {
+    package let expectedPodID: String
+    package let claimFilePath: String
+    package let publicKeyFilePath: String
+
+    package init(
+        expectedPodID: String,
+        claimFilePath: String,
+        publicKeyFilePath: String
+    ) {
+        self.expectedPodID = expectedPodID
+        self.claimFilePath = claimFilePath
+        self.publicKeyFilePath = publicKeyFilePath
     }
 }
 
@@ -425,6 +444,7 @@ package enum AgentBrokerPathing {
         noEmbedder: Bool,
         requireVector: Bool = false,
         purgeSessionsOnEnd: Bool = false,
+        storeIdentity: AgentBrokerStoreIdentityConfiguration? = nil,
         embedderTuning: CommandLineEmbedderRuntimeTuning = .fromEnvironment()
     ) throws -> AgentBrokerConfiguration {
         let expandedStore = expandPath(storePath)
@@ -433,7 +453,10 @@ package enum AgentBrokerPathing {
             sessionRootPath: sessionRootPath
         )
         let binaryIdentity = executableIdentity(path: brokerExecutablePath)
-        let key = "\(expandedStore)|\(expandedSessionRoot)|\(embedderChoice)|\(noEmbedder)|\(requireVector)|\(purgeSessionsOnEnd)|\(embedderTuning.brokerCacheKey)|\(binaryIdentity)"
+        let identityKey = storeIdentity.map {
+            "\($0.expectedPodID)|\(expandPath($0.claimFilePath))|\(expandPath($0.publicKeyFilePath))"
+        } ?? "unbound"
+        let key = "\(expandedStore)|\(expandedSessionRoot)|\(embedderChoice)|\(noEmbedder)|\(requireVector)|\(purgeSessionsOnEnd)|\(identityKey)|\(embedderTuning.brokerCacheKey)|\(binaryIdentity)"
         let socketName = "\(stableHexHash(key)).sock"
         let preferredSocketRoot = socketRootPath.map { URL(fileURLWithPath: expandPath($0), isDirectory: true) } ?? brokerSocketRoot()
         let socketRoot = try usableSocketRoot(preferred: preferredSocketRoot, socketName: socketName)
@@ -448,6 +471,7 @@ package enum AgentBrokerPathing {
             noEmbedder: noEmbedder,
             requireVector: requireVector,
             purgeSessionsOnEnd: purgeSessionsOnEnd,
+            storeIdentity: storeIdentity,
             embedderTuning: embedderTuning
         )
     }

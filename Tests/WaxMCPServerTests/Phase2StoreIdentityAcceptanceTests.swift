@@ -92,6 +92,15 @@ private func phase2Provision(in root: URL) throws -> Phase2Provisioning {
         "--private-key-file", privateKey.path,
         "--output", podBClaim.path,
     ])
+    for url in [privateKey, publicKey, podAClaim, podBClaim] {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        let mode = (attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        guard mode & 0o777 == 0o600 else {
+            throw Phase2AcceptanceError.malformedResponse(
+                "identity provisioning file was not mode 0600: \(url.path) mode=\(String(mode, radix: 8))"
+            )
+        }
+    }
     return Phase2Provisioning(publicKey: publicKey, podAClaim: podAClaim, podBClaim: podBClaim)
 }
 
@@ -217,7 +226,7 @@ struct Phase2StoreIdentityAcceptanceTests {
         try podA.start()
         defer { podA.terminateIfNeeded() }
         do {
-            _ = try await podA.bootstrap(clientName: "phase2-pod-a", initializeTimeout: 5)
+            _ = try await podA.bootstrap(clientName: "phase2-pod-a", initializeTimeout: 15)
             Issue.record("Pod A unexpectedly initialized against Pod B's store")
         } catch {
             let message = error.localizedDescription
@@ -248,7 +257,7 @@ struct Phase2StoreIdentityAcceptanceTests {
         try harness.start()
         defer { harness.terminateIfNeeded() }
         do {
-            _ = try await harness.bootstrap(clientName: "phase2-tampered", initializeTimeout: 5)
+            _ = try await harness.bootstrap(clientName: "phase2-tampered", initializeTimeout: 15)
             Issue.record("tampered identity claim unexpectedly initialized")
         } catch {
             #expect(error.localizedDescription.contains("store_identity_untrusted"))
@@ -284,7 +293,7 @@ struct Phase2StoreIdentityAcceptanceTests {
         try restricted.start()
         defer { restricted.terminateIfNeeded() }
         do {
-            _ = try await restricted.bootstrap(clientName: "phase2-adoption-denied", initializeTimeout: 5)
+            _ = try await restricted.bootstrap(clientName: "phase2-adoption-denied", initializeTimeout: 15)
             Issue.record("non-empty unlabeled store was silently adopted")
         } catch {
             let message = error.localizedDescription

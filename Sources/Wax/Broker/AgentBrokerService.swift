@@ -16,6 +16,7 @@ package actor AgentBrokerService {
     let scopeContext: MemoryScopeContext
     let promotionSettings: BrokerPromotionSettings
     let purgeSessionsOnEnd: Bool
+    let storeIdentity: VerifiedStoreIdentity?
     let embeddingRequest: EmbeddingOpenRequest
     let readiness: EmbeddingReadiness
     let factoryOverride: (@Sendable () async throws -> any EmbeddingProvider)?
@@ -36,6 +37,7 @@ package actor AgentBrokerService {
         embedderChoice: String,
         requireVector: Bool,
         purgeSessionsOnEnd: Bool = false,
+        storeIdentityRequirement: StoreIdentityRequirement? = nil,
         enableAccessStatsScoring: Bool = true,
         embedderTuning: CommandLineEmbedderRuntimeTuning = .fromEnvironment(),
         embedderOverride: (any EmbeddingProvider)? = nil,
@@ -111,8 +113,9 @@ package actor AgentBrokerService {
         config.enableStructuredMemory = true
         config.enableAccessStatsScoring = enableAccessStatsScoring
         config.defaultScopeContext = scopeContext
+        let openedLongTermMemory: MemoryOrchestrator
         do {
-            self.longTermMemory = try await EmbeddingReadinessBinding.openOrchestrator(
+            openedLongTermMemory = try await EmbeddingReadinessBinding.openOrchestrator(
                 at: longTermStoreURL,
                 config: config,
                 request: request,
@@ -128,6 +131,21 @@ package actor AgentBrokerService {
                 throw BrokerStartupError("Vector search required but the embedding provider is unavailable.")
             }
             throw error
+        }
+        self.longTermMemory = openedLongTermMemory
+        if let storeIdentityRequirement {
+            do {
+                self.storeIdentity = try await openedLongTermMemory.bindStoreIdentity(
+                    provisioningClaim: storeIdentityRequirement.provisioningClaim,
+                    publicKey: storeIdentityRequirement.publicKey,
+                    expectedPodID: storeIdentityRequirement.expectedPodID
+                )
+            } catch {
+                try? await openedLongTermMemory.close()
+                throw error
+            }
+        } else {
+            self.storeIdentity = nil
         }
     }
 
@@ -289,7 +307,7 @@ package actor AgentBrokerService {
 
             return AgentBrokerResponse.success(
                 id: request.id,
-                payload: payload,
+                payload: attachingVerifiedStoreProvenance(to: payload),
                 shouldExit: shouldExit
             )
         } catch let error as BrokerSessionInactiveError {
@@ -304,6 +322,30 @@ package actor AgentBrokerService {
                 message: error.localizedDescription
             )
         }
+    }
+
+    private func attachingVerifiedStoreProvenance(to payload: AgentBrokerValue) -> AgentBrokerValue {
+        guard let storeIdentity, case .object(var object) = payload else {
+            return payload
+        }
+        let provenance = AgentBrokerValue.object([
+            "identity_version": .from(storeIdentity.version),
+            "pod_id": .string(storeIdentity.podID),
+            "store_id": .string(storeIdentity.storeID.uuidString.lowercased()),
+            "issued_at_ms": .from(storeIdentity.issuedAtMs),
+            "issuer_key_id": .string(storeIdentity.issuerKeyID),
+            "scope_verified": .bool(true),
+        ])
+        object["provenance"] = provenance
+        for key in ["results", "hits", "matches"] {
+            guard case .array(let values)? = object[key] else { continue }
+            object[key] = .array(values.map { value in
+                guard case .object(var result) = value else { return value }
+                result["provenance"] = provenance
+                return .object(result)
+            })
+        }
+        return .object(object)
     }
 }
 

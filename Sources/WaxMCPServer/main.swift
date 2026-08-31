@@ -23,7 +23,7 @@ import WaxVectorSearchArctic
 #endif
 
 enum WaxMCPServerMetadata {
-    static let version = "0.1.37-cmux.1"
+    static let version = "0.1.37-cmux.2"
 }
 
 @available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
@@ -73,11 +73,20 @@ struct WaxMCPServerCommand: ParsableCommand {
     @Option(name: .customLong("bound-project"), help: "Immutable project binding for pod-lead/delegate roles (fallback: WAX_MCP_BOUND_PROJECT).")
     var boundProject: String?
 
+    @Option(name: .customLong("bound-pod-id"), help: "Immutable pod identity for restricted roles (fallback: WAX_MCP_BOUND_POD_ID).")
+    var boundPodID: String?
+
     @Option(name: .customLong("bound-repo"), help: "Optional immutable repository binding (fallback: WAX_MCP_BOUND_REPO).")
     var boundRepo: String?
 
     @Option(name: .customLong("bound-session-id"), help: "Optional immutable standing-session UUID (fallback: WAX_MCP_BOUND_SESSION_ID).")
     var boundSessionID: String?
+
+    @Option(name: .customLong("store-identity-claim-file"), help: "Signed store identity claim (fallback: WAX_MCP_STORE_IDENTITY_CLAIM_FILE).")
+    var storeIdentityClaimFile: String?
+
+    @Option(name: .customLong("store-identity-public-key-file"), help: "Ed25519 identity issuer public key (fallback: WAX_MCP_STORE_IDENTITY_PUBLIC_KEY_FILE).")
+    var storeIdentityPublicKeyFile: String?
 
     @Flag(name: .customLong("allow-global-recall"), help: "Permit global recall for a pod-lead role. Disabled by default.")
     var allowGlobalRecall = false
@@ -125,6 +134,7 @@ struct WaxMCPServerCommand: ParsableCommand {
 
         let currentExecutablePath = try resolveCurrentExecutablePath()
         let accessPolicy = try normalizedAccessPolicy()
+        let storeIdentity = try normalizedStoreIdentityConfiguration(accessPolicy: accessPolicy)
         let embedderTuning = CommandLineEmbedderRuntimeTuning.fromEnvironment()
         let brokerConfiguration = try AgentBrokerPathing.configuration(
             brokerExecutablePath: AgentBrokerPathing.resolveBrokerCLIPath(currentExecutablePath: currentExecutablePath),
@@ -134,6 +144,7 @@ struct WaxMCPServerCommand: ParsableCommand {
             noEmbedder: noEmbedder,
             requireVector: false,
             purgeSessionsOnEnd: true,
+            storeIdentity: storeIdentity,
             embedderTuning: embedderTuning
         )
         let brokerStarted = try await AgentBrokerClient.ensureAvailable(configuration: brokerConfiguration)
@@ -156,6 +167,7 @@ struct WaxMCPServerCommand: ParsableCommand {
                 "structuredMemory=\(memoryConfig.enableStructuredMemory) " +
                 "accessStatsScoring=\(memoryConfig.enableAccessStatsScoring) " +
                 "accessRole=\(accessPolicy.role.rawValue) " +
+                "boundPodID=\(accessPolicy.boundPodID ?? "none") " +
                 "boundProject=\(accessPolicy.boundProject ?? "none") " +
                 "licenseValidation=\(licenseEnabled) " +
                 "vectorSearch=\(!noEmbedder) " +
@@ -272,6 +284,11 @@ struct WaxMCPServerCommand: ParsableCommand {
             return .unrestricted
         }
 
+        let podID = normalizedOption(boundPodID ?? environment["WAX_MCP_BOUND_POD_ID"])
+        guard let podID else {
+            throw MCP.MCPError.invalidRequest("bound-pod-id is required for pod-lead and delegate access roles")
+        }
+        _ = try StoreIdentityAuthority.normalizedPodID(podID)
         let project = normalizedOption(boundProject ?? environment["WAX_MCP_BOUND_PROJECT"])
         guard let project else {
             throw MCP.MCPError.invalidRequest("bound-project is required for pod-lead and delegate access roles")
@@ -293,6 +310,7 @@ struct WaxMCPServerCommand: ParsableCommand {
             return .unrestricted
         case .podLead:
             return .podLead(
+                podID: podID,
                 project: project,
                 repo: repo,
                 sessionID: sessionID,
@@ -302,8 +320,35 @@ struct WaxMCPServerCommand: ParsableCommand {
                 )
             )
         case .delegate:
-            return .delegate(project: project, repo: repo, sessionID: sessionID)
+            return .delegate(podID: podID, project: project, repo: repo, sessionID: sessionID)
         }
+    }
+
+    private func normalizedStoreIdentityConfiguration(
+        accessPolicy: WaxMCPAccessPolicy
+    ) throws -> AgentBrokerStoreIdentityConfiguration? {
+        let environment = ProcessInfo.processInfo.environment
+        let podID = accessPolicy.boundPodID
+            ?? normalizedOption(boundPodID ?? environment["WAX_MCP_BOUND_POD_ID"])
+        let claimFile = normalizedOption(
+            storeIdentityClaimFile ?? environment["WAX_MCP_STORE_IDENTITY_CLAIM_FILE"]
+        )
+        let publicKeyFile = normalizedOption(
+            storeIdentityPublicKeyFile ?? environment["WAX_MCP_STORE_IDENTITY_PUBLIC_KEY_FILE"]
+        )
+        if podID == nil, claimFile == nil, publicKeyFile == nil {
+            return nil
+        }
+        guard let podID, let claimFile, let publicKeyFile else {
+            throw MCP.MCPError.invalidRequest(
+                "bound-pod-id, store-identity-claim-file, and store-identity-public-key-file must be supplied together"
+            )
+        }
+        return AgentBrokerStoreIdentityConfiguration(
+            expectedPodID: try StoreIdentityAuthority.normalizedPodID(podID),
+            claimFilePath: AgentBrokerPathing.expandPath(claimFile),
+            publicKeyFilePath: AgentBrokerPathing.expandPath(publicKeyFile)
+        )
     }
 
     private func normalizedOption(_ value: String?) -> String? {

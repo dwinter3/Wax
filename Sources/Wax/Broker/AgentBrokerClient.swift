@@ -143,6 +143,13 @@ package enum AgentBrokerClient {
         if configuration.purgeSessionsOnEnd {
             process.arguments?.append("--purge-sessions-on-end")
         }
+        if let identity = configuration.storeIdentity {
+            process.arguments?.append(contentsOf: [
+                "--expected-pod-id", identity.expectedPodID,
+                "--store-identity-claim-file", identity.claimFilePath,
+                "--store-identity-public-key-file", identity.publicKeyFilePath,
+            ])
+        }
         process.environment = ProcessInfo.processInfo.environment
 
         // Keep stdin and stdout on separate descriptors. Foundation may close a

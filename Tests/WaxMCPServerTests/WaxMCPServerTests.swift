@@ -3635,6 +3635,9 @@ func rememberSearchAndRecallExposeTypedExplainableMemory() async throws {
             params: .init(name: "recall", arguments: [
                 "query": .string("release notes preference"),
                 "limit": .int(3),
+                "scope": .string("project"),
+                "project": .string("Wax"),
+                "repo": .string("Wax"),
             ]),
             broker: service
         )

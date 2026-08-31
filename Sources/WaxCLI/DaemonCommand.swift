@@ -36,7 +36,17 @@ struct DaemonCommand: AsyncParsableCommand {
     )
     var purgeSessionsOnEnd = false
 
+    @Option(name: .customLong("expected-pod-id"), help: "Server-owned pod identity required for this store")
+    var expectedPodID: String?
+
+    @Option(name: .customLong("store-identity-claim-file"), help: "Signed store identity claim to install or verify")
+    var storeIdentityClaimFile: String?
+
+    @Option(name: .customLong("store-identity-public-key-file"), help: "Ed25519 public key used to verify the store identity")
+    var storeIdentityPublicKeyFile: String?
+
     func runAsync() async throws {
+        let identityRequirement = try normalizedStoreIdentityRequirement()
         let service = try await AgentBrokerService(
             storePath: store.storePath,
             sessionRootPath: AgentBrokerPathing.resolveSessionRootPath(
@@ -47,6 +57,7 @@ struct DaemonCommand: AsyncParsableCommand {
             embedderChoice: store.embedder.rawValue,
             requireVector: store.requireVector,
             purgeSessionsOnEnd: purgeSessionsOnEnd,
+            storeIdentityRequirement: identityRequirement,
             enableAccessStatsScoring: featureFlagEnabled(
                 "WAX_MCP_FEATURE_ACCESS_STATS",
                 default: true
@@ -87,6 +98,23 @@ struct DaemonCommand: AsyncParsableCommand {
 }
 
 private extension DaemonCommand {
+    func normalizedStoreIdentityRequirement() throws -> StoreIdentityRequirement? {
+        let values = [expectedPodID, storeIdentityClaimFile, storeIdentityPublicKeyFile]
+        if values.allSatisfy({ $0 == nil }) {
+            return nil
+        }
+        guard let expectedPodID, let storeIdentityClaimFile, let storeIdentityPublicKeyFile else {
+            throw CLIError(
+                "--expected-pod-id, --store-identity-claim-file, and --store-identity-public-key-file must be supplied together"
+            )
+        }
+        return try StoreIdentityRequirement.load(
+            expectedPodID: expectedPodID,
+            claimFilePath: storeIdentityClaimFile,
+            publicKeyFilePath: storeIdentityPublicKeyFile
+        )
+    }
+
     #if canImport(Darwin)
     var unixStreamSocketType: Int32 { SOCK_STREAM }
     #elseif canImport(Glibc)
