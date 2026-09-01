@@ -9,17 +9,26 @@ package actor MemoryOrchestrator {
         package var framesAdded: UInt64
         package var deduplicated: Bool
         package var searchable: Bool
+        package var captureAdmission: CaptureAdmissionVerdict
+        package var captureReason: String?
+        package var capturePolicyVersion: String
 
         package init(
             frameId: UInt64,
             framesAdded: UInt64,
             deduplicated: Bool,
-            searchable: Bool
+            searchable: Bool,
+            captureAdmission: CaptureAdmissionVerdict,
+            captureReason: String?,
+            capturePolicyVersion: String
         ) {
             self.frameId = frameId
             self.framesAdded = framesAdded
             self.deduplicated = deduplicated
             self.searchable = searchable
+            self.captureAdmission = captureAdmission
+            self.captureReason = captureReason
+            self.capturePolicyVersion = capturePolicyVersion
         }
     }
 
@@ -535,16 +544,49 @@ package actor MemoryOrchestrator {
     @discardableResult
     package func remember(_ content: String, metadata: [String: String] = [:]) async throws -> RememberResult {
         lastWriteActivityAt = .now
+        let captureDecision = CaptureAdmission.classify(content: content, metadata: metadata)
+        var writeMetadata = metadata
+        if CaptureAdmission.isEnabled {
+            writeMetadata["wax.capture.admission"] = captureDecision.verdict.rawValue
+            writeMetadata["wax.capture.policy_version"] = CaptureAdmission.policyVersion
+            if let reason = captureDecision.reason {
+                writeMetadata["wax.capture.reason"] = reason
+            } else {
+                writeMetadata.removeValue(forKey: "wax.capture.reason")
+            }
+        }
+
         let contentData = Data(content.utf8)
         let contentHash = ContentHasher.hash(contentData).hexString
         let chunks = await TextChunker.chunk(text: content, strategy: config.chunking)
         let (localEmbedder, localCapabilities) = readyEmbedderSnapshot
 
-        var docMeta = Metadata(metadata)
+        var docMeta = Metadata(writeMetadata)
         docMeta.entries[Self.contentHashMetadataKey] = contentHash
         if docMeta.entries["session_id"] == nil, let session = currentSessionId {
             docMeta.entries["session_id"] = session.uuidString
         }
+
+        if captureDecision.verdict == .quarantine {
+            let frameId = try await session.put(
+                contentData,
+                options: FrameMetaSubset(
+                    role: .document,
+                    metadata: docMeta
+                )
+            )
+            try await removeSearchIndexes(frameIds: [frameId])
+            return RememberResult(
+                frameId: frameId,
+                framesAdded: 1,
+                deduplicated: false,
+                searchable: false,
+                captureAdmission: captureDecision.verdict,
+                captureReason: captureDecision.reason,
+                capturePolicyVersion: CaptureAdmission.policyVersion
+            )
+        }
+
         let effectiveSessionId = docMeta.entries["session_id"]
         if let existingProbe = await wax.rememberDedupProbe(
             contentHash: contentHash,
@@ -559,7 +601,10 @@ package actor MemoryOrchestrator {
                     deduplicated: true,
                     searchable: !chunks.isEmpty && (
                         config.enableTextSearch || (config.enableVectorSearch && localEmbedder != nil)
-                    )
+                    ),
+                    captureAdmission: captureDecision.verdict,
+                    captureReason: captureDecision.reason,
+                    capturePolicyVersion: CaptureAdmission.policyVersion
                 )
             }
             // Single-chunk remember writes only the document. A matching
@@ -573,7 +618,10 @@ package actor MemoryOrchestrator {
                     frameId: existingProbe.documentId,
                     framesAdded: 0,
                     deduplicated: true,
-                    searchable: true
+                    searchable: true,
+                    captureAdmission: captureDecision.verdict,
+                    captureReason: captureDecision.reason,
+                    capturePolicyVersion: CaptureAdmission.policyVersion
                 )
             }
         }
@@ -602,7 +650,10 @@ package actor MemoryOrchestrator {
                 frameId: frameId,
                 framesAdded: 1,
                 deduplicated: false,
-                searchable: false
+                searchable: false,
+                captureAdmission: captureDecision.verdict,
+                captureReason: captureDecision.reason,
+                capturePolicyVersion: CaptureAdmission.policyVersion
             )
         }
 
@@ -659,7 +710,10 @@ package actor MemoryOrchestrator {
                 frameId: frameId,
                 framesAdded: 1,
                 deduplicated: false,
-                searchable: config.enableTextSearch || chunkEmbedding != nil
+                searchable: config.enableTextSearch || chunkEmbedding != nil,
+                captureAdmission: captureDecision.verdict,
+                captureReason: captureDecision.reason,
+                capturePolicyVersion: CaptureAdmission.policyVersion
             )
         }
 
@@ -766,7 +820,7 @@ package actor MemoryOrchestrator {
                 option.chunkCount = UInt32(chunkCount)
                 option.searchText = batchChunks[localIdx]
 
-                var chunkMeta = Metadata(metadata)
+                var chunkMeta = Metadata(writeMetadata)
                 if let effectiveSessionId {
                     chunkMeta.entries["session_id"] = effectiveSessionId
                 }
@@ -815,8 +869,24 @@ package actor MemoryOrchestrator {
             frameId: docId,
             framesAdded: UInt64(chunkCount + 1),
             deduplicated: false,
-            searchable: config.enableTextSearch || writeVectors
+            searchable: config.enableTextSearch || writeVectors,
+            captureAdmission: captureDecision.verdict,
+            captureReason: captureDecision.reason,
+            capturePolicyVersion: CaptureAdmission.policyVersion
         )
+    }
+
+    /// Drops vector and text postings for frames that must remain auditable but
+    /// must not be searchable through either retrieval lane.
+    private func removeSearchIndexes(frameIds: [UInt64]) async throws {
+        for frameId in frameIds {
+            if config.enableVectorSearch {
+                try await session.removeVector(frameId: frameId)
+            }
+            if config.enableTextSearch {
+                try await session.removeText(frameId: frameId)
+            }
+        }
     }
 
     private static func rememberDedupEmbeddingIdentity(
