@@ -8,8 +8,15 @@ Supersedes the mechanism in PR #2 (`cmux/phase2-store-identity`) and its compani
 `Docs/Fork/STORE_IDENTITY.md`.
 
 Everything in §1 was read in the source tree at `cmux/phase2-store-identity` (`7faf8e6`) and is
-cited to file and line. Claims are marked **verified** (read the code, or measured on disk) or
-**inferred**. Where I could not establish something, it says so.
+cited to file and line. Claims are marked **verified** (read the code), **measured** (an experiment
+was run, with controls), or **inferred**. Where I could not establish something — or deliberately
+did not measure it — it says so.
+
+**One claim in §1 has been narrowed since the first draft of this document.** The plaintext index
+exposure is a ~50–100 ms **race**, not a durable on-disk residue: the copy is created on 5 of 5
+rejected opens and read back in the clear, but it survives 0 of 5 clean process exits. §1.1 carries
+the measurement, the controls, and what the correction does and does not change about the proposal.
+The proposal is unchanged; its justification is.
 
 ---
 
@@ -57,10 +64,11 @@ What has already happened by the time `bindStoreIdentity` is called — all **ve
 | Header pages A/B read, TOC decoded, WAL replayed | `Wax.swift:642-643`, `:673`, `:714` | attacker-controlled structure parsed before any authentication |
 | **File truncated** | `Wax.swift:800-804` — `if repair, fileSize > requiredEnd { try file.truncate(to: requiredEnd); try file.fsync() }` | **a foreign store is written to before it is judged** |
 | Read-write session opened | `Orchestrator/MemoryOrchestrator.swift:454` — `wax.openSession(.readWrite(.wait), …)` | writer lease taken (in-process only, no disk write — `Wax.swift:371-386`) |
-| **Full-text index copied to a temp file on disk** | `WaxSession.swift:73-78` → `WaxTextSearch/FTS5SearchEngine.swift:81-86` → `:52-64` | see below |
+| **Full-text index copied to a temp file on disk** | `WaxSession.swift:73-78` → `WaxTextSearch/FTS5SearchEngine.swift:81-86` → `:52-64` | a ~50–100 ms plaintext window, **measured** — see below |
 | Vector index loaded into memory | `WaxSession.swift:83-96` | B's embeddings resident in A's process |
 
-The index copy is the sharpest part. `FTS5SearchEngine.deserialize` writes the store's committed
+The index copy is the sharpest part, and it is the one claim in this document that has been
+**measured rather than only read**. `FTS5SearchEngine.deserialize` writes the store's committed
 lexical index straight to a new file:
 
 ```swift
@@ -80,15 +88,64 @@ CREATE VIRTUAL TABLE IF NOT EXISTS frames_fts USING fts5(content, tokenize = 'un
 
 There is no `content=''` external-content option, so the full original text of every indexed frame
 lives in the fts5 shadow tables. **The searchable index stores content, not identifiers** —
-confirmed. So refusing pod B's store still materialises B's complete indexed text as a file on
-disk, under a name the rejecting process chose, before the refusal.
+confirmed by reading, and confirmed again by reading canary strings back out of the copy.
 
-No explicit mode is set on that temp file (**verified** — `createFile(atPath:contents:)` with no
+#### What the experiment measured (n=5, with controls)
+
+| scenario | copy created | survived process exit |
+|---|---|---|
+| foreign-pod rejected open | **5 of 5** | **0 of 5** |
+| rejected open, real corpus store | 1 | 0 |
+| matched identity, **no write at all** | 1 | 0 |
+| no-op control, same window | **0** | 0 |
+
+**Confirmed.** The store's plaintext text index *is* written before the identity check, and a
+separate same-user process read the content back — all seeded canary strings in the clear, and on
+the corpus store its actual text — on **every** attempt. The ordering is now established
+behaviourally as well as by reading, and the *matched-identity, no-write* row is the load-bearing
+one: an open that writes nothing still produces the copy, so **it is the open that writes it, not
+the write path.**
+
+**Narrowed — and this correction matters.** "A rejected foreign store leaves a plaintext copy on
+disk" is **false as stated**. It does not, on a clean exit: the destructor runs on the rejection
+path, and 0 of 5 survived. Persistence requires **abnormal termination**, which was demonstrated
+separately — a kill during the window leaves the directory behind carrying the canary, and a kill
+after roughly 100 ms does not, because cleanup has already run.
+
+**So the honest statement is a live window, not a durable artifact:** roughly **50–100 ms** on the
+stores tested, during which any same-user process can read another pod's memory in the clear. That
+is still a real breach of the boundary this design exists to create — the adversary model is a
+co-resident agent, and it succeeded 5 times out of 5 — but it is a **race, not a residue**, and the
+two need different remedies. A reviewer who goes looking for plaintext lying around after the fact
+will find nothing; nothing here should be read as predicting they will, and finding nothing would
+wrongly discredit the finding.
+
+**This changes the justification, not the proposal.** The remedy is *not* the cleanup path —
+cleanup works. It is the eager index load in the session initializer running ahead of the identity
+binding, which is exactly what §3.4's header-first sequence removes: under it the index is never
+loaded until the store has been admitted, so the window never opens.
+
+**Two limits, carried deliberately.**
+
+- Whether the window scales with store size is **unmeasured**, and the evidence hints it may not —
+  a 4.8 MB store produced a 143 KB index against 135 KB for a small one. Do not extrapolate that a
+  bigger store means a longer exposure.
+- The separate report of a **routine leak on every write** stands on its own and is a *different*
+  finding from this one. Keeping them distinct matters: conflating a race with a leak would repeat
+  the error this correction exists to fix.
+
+**Why these numbers are worth anything.** The first probe isolated its own leaks by redirecting the
+temp location, and this platform's file APIs ignore that redirection entirely — so its initial
+readings were zeros from an observer that *could not have produced a positive*. The experimenter
+caught that, rebuilt the probe, and proved the replacement by having it catch a
+deliberately-created 150 ms transient before trusting it. Every figure above comes from the proven
+probe. This is the same failure class the design is about, caught one layer up.
+
+No explicit mode is set on the temp file (**verified** — `createFile(atPath:contents:)` with no
 attributes), so it takes the process umask. On macOS `FileManager.default.temporaryDirectory` is
-the per-user `$TMPDIR`, so this is not a cross-*user* exposure — but every agent in this fleet runs
-as the **same** operating-system user, so it is readable by any sibling agent for the lifetime of
-the temp directory (**inferred** from the code plus the fleet's documented single-UID model; not
-measured live).
+the per-user `$TMPDIR`, so this is not a cross-*user* exposure. It does not need to be: every agent
+in this fleet runs as the **same** operating-system user, which is exactly the reader the 5-of-5
+read-back used.
 
 **The write half.** The rejection path is `try? await openedLongTermMemory.close()`, and
 `MemoryOrchestrator.close()` (`MemoryOrchestrator.swift:2010-2044`) begins `try await flush()` and
@@ -584,11 +641,14 @@ first. I was asked to test that rather than adopt it.
 
 **Partly overstated, and the distinction matters.**
 
-Reordering *can* do real good. A reordered `bindStoreIdentity` could read the header and TOC, read
-the single identity frame, and check it **before** opening a read-write session, before
-`FTS5SearchEngine.load`, and before the vector load. That would remove the temp-file index spill,
-the vector residency, and the writer lease. It is a genuine reduction in blast radius and it is
-cheap.
+Reordering *can* do real good, and the §1.1 measurement raises how much. A reordered
+`bindStoreIdentity` could read the header and TOC, read the single identity frame, and check it
+**before** opening a read-write session, before `FTS5SearchEngine.load`, and before the vector load.
+Because the measurement localised the plaintext window to the **eager index load in the session
+initializer** — an open that writes nothing still produced the copy — moving the check ahead of that
+initializer closes the 50–100 ms window outright, not merely narrows it. It also removes the vector
+residency and the writer lease. That is a larger, cheaper win than the first draft of this document
+credited.
 
 Reordering *cannot* produce the property, for reasons that are independent of order:
 
@@ -656,13 +716,26 @@ Rebase it onto `cmux/phase1-security`. One real interaction to flag for its revi
 durable write path, and §3.5 adds a signing step to every commit. That is a merge cost, not a
 conflict of substance, and it argues for landing PR #3 **before** the v1.1 work rather than after.
 
-### 6.3 The second isolated fix
+### 6.3 The second and third isolated fixes
 
-Independent of everything above, and safe on its own: **the rejection path in
-`AgentBrokerService.init` must not call `close()`.** Replacing
+Independent of everything above, and safe on their own:
+
+**(a) The rejection path in `AgentBrokerService.init` must not call `close()`.** Replacing
 `try? await openedLongTermMemory.close()` with a non-flushing release removes the write half of
 Finding 1 without touching the format. It is a few lines. It does not fix the disclosure half and
 must not be described as if it did.
+
+**(b) Move the identity check ahead of the session initializer.** The measurement in §1.1 localised
+the plaintext window precisely enough to make this a targeted fix rather than a hopeful one: the
+copy is produced by the eager index load in the session initializer, so checking before that
+initializer runs closes the window. This is the largest single risk reduction available without a
+format change, and it is now supported by evidence rather than by reading alone. It still does not
+give the property — Findings 2 and 3 are order-invariant (§6.1) — and it must not be described as
+if it did.
+
+Note what (b) is *not*: it is not a fix to the cleanup path. Cleanup already works, measured 0 of 5
+survivors. Anyone reaching for "make sure the temp file is deleted" is fixing the thing that is not
+broken.
 
 ---
 
@@ -678,9 +751,12 @@ does not have. Nothing ships; nothing regresses. This should happen before anyth
 before this design is accepted.
 
 **P1 — Land the independent wins.**
-PR #1 with `--access-role` required; PR #3 rebased; §6.3's rejection-path fix. Optionally the
-cheap reorder from §6.1, clearly labelled as a blast-radius reduction and not as the property.
-Defensible: strictly better than `main`, and it claims nothing new.
+PR #1 with `--access-role` required; PR #3 rebased; **both** of §6.3's isolated fixes — the
+rejection-path close (a) and the check-before-session-initializer reorder (b). The reorder is
+promoted from "optional" to expected here, because the §1.1 measurement shows it closes the
+50–100 ms plaintext window rather than merely narrowing it. Both must be labelled as blast-radius
+reduction, never as the property. Defensible: strictly better than `main`, and it claims nothing
+new.
 
 **P2 — Format v1.1 and the open path.**
 The header block, the certificate, the signature, the eight-step admission sequence, the
@@ -710,9 +786,21 @@ red first:
 1. **Byte-identity across a refusal.** Record the store file's SHA-256 and mtime, present it to a
    broker configured for a different pod, assert refusal, assert both unchanged. This is the test
    that would have caught the repair truncate and the flushing close.
-2. **No index spill.** Enumerate `$TMPDIR/wax-fts5-*` before and after a refused open; assert the
-   set is unchanged. Needs a positive control: the *same* assertion against an **accepted** open
-   must show the directory appearing, otherwise a broken observer reports a clean zero.
+2. **No index spill — sampled DURING the open, not after it.** The §1.1 measurement makes the naive
+   form of this test worthless: enumerating `$TMPDIR/wax-fts5-*` *after* a refused open passes today,
+   because cleanup already ran. The test must sample while the open is in flight and assert the
+   directory never appears. Three controls, all mandatory, because this is the exact test that was
+   got wrong once already:
+   - **Positive control** — the same sampler against an **accepted** open must catch the directory,
+     or a broken observer reports a clean zero.
+   - **Prove the sampler first** — point it at a deliberately-created ~150 ms transient and require
+     it to catch that before any run of it is trusted. Redirecting the temp location to isolate the
+     test does **not** work: the platform's file APIs ignore the redirection, which is how the first
+     probe produced zeros it could not have produced a positive from.
+   - **Negative control** — a no-op window must produce zero, so a positive is not the sampler
+     inventing directories.
+   The assertion is about the **window**, not about residue on disk. Do not restate it as
+   "no plaintext is left behind"; that is already true and tests nothing.
 3. **Transplant.** Build a store containing attacker-chosen frames plus a byte-exact copy of pod A's
    valid claim/certificate, present it to A's broker, assert refusal. Must be red today — this is
    Finding 2's missing test, and its absence is why the property was believed.
@@ -787,10 +875,15 @@ Read at `cmux/phase2-store-identity` (`7faf8e6`), tree
 | 1 | Store fully opened before identity check | **verified** — `AgentBrokerService.swift:116-148` |
 | 2 | Default open is `repair: true` and truncates | **verified** — `Wax.swift:610-611`, `:800-804` |
 | 3 | Read-write session opened pre-check | **verified** — `MemoryOrchestrator.swift:454` |
-| 4 | FTS index copied to a temp file | **verified** — `FTS5SearchEngine.swift:52-64`, `:81-86` |
+| 4 | FTS index copied to a temp file | **verified** — `FTS5SearchEngine.swift:52-64`, `:81-86` — and **measured**, 5 of 5 rejected opens |
+| 4b | It is the OPEN that writes the copy, not the write path | **measured** — a matched-identity open that writes nothing still produced the copy |
 | 5 | FTS table is contentful | **verified** — `FTS5Schema.swift:8` |
 | 6 | Temp index file gets no explicit mode | **verified** (absence of attributes at `FTS5SearchEngine.swift:59`) |
-| 7 | Same-UID readability of that temp file | **inferred** — code + documented fleet model; not measured live |
+| 7 | Same-UID readability of that temp file | **measured** — a separate same-user process read the canaries, and the corpus store's real text, in the clear on every attempt |
+| 7b | The copy does NOT survive a clean process exit | **measured** — 0 of 5; the destructor runs on the rejection path. Persistence needs abnormal termination (kill during the window leaves it; kill after ~100 ms does not) |
+| 7c | Exposure is a ~50–100 ms window, on the stores tested | **measured** — a race, not a residue |
+| 7d | Whether the window scales with store size | **UNMEASURED** — a 4.8 MB store produced a 143 KB index vs 135 KB for a small one; do not extrapolate |
+| 7e | Probe validity | **controlled** — the first probe redirected `$TMPDIR` (which the platform's file APIs ignore) and returned zeros it could not have produced a positive from; the replacement was proved against a deliberate 150 ms transient, and a no-op control returned 0 |
 | 8 | Rejection path flushes | **verified** — `AgentBrokerService.swift:142`, `MemoryOrchestrator.swift:2010-2044` |
 | 9 | Signature covers no content | **verified** — `StoreIdentity.swift:180-186` |
 | 10 | Admission is claim equality | **verified** — `StoreIdentityBinding.swift:44-55` |
