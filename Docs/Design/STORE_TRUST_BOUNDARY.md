@@ -28,10 +28,16 @@ silently, because how each was found matters more than the fix.**
    the two things it signed. One appended record, no header or footer byte touched, and the file
    does not even change size. §1.7 has it, and the project's own test asserts the sequence works.
 
-**Rounds 2 and 3 were the same defect, and the fix for round 3 is not a third signature.** Both were
-a signed *start* with an attacker-controlled *stop*. §2's **P6** names that class, and **§3.7 is a
-region-by-region map of the whole file with a verdict for each** — so "is there another one?" is
-answered by enumeration rather than by the next review. §3.8 closes the log.
+4. **Round 4 found the map's own bound was unauthenticated.** §3.7 enumerated the regions of *the
+   file* — but the broker opens **three store populations and authenticates one**, and the search
+   index's authenticated bytes are read back through an unsigned temp copy that is the actual read
+   path. Two rows added (R10, R11); the mechanism is unchanged.
+
+**Rounds 2, 3 and 4 were the same defect at successively higher levels.** Each was a signed *start*
+with an unauthenticated *stop*: the footer's location, then the log's extent, then the enumeration's
+own scope. §2's **P6** names the class, and **§3.7 is a region-by-region map with a verdict for
+each** — so "is there another one?" is answered by enumeration rather than by the next review. §3.8
+closes the log. **Round 4's lesson is that P6 binds the enumeration too, not only the offsets.**
 
 Every "already implemented" claim in this document was re-audited line by line after round 2, and
 this round added a second audit pass for a different failure shape: **sentences that are true of one
@@ -404,11 +410,20 @@ That is why the answer below is a region map and a property, not a third signatu
 
 ## 2. The property to be established
 
-Stated so that each clause is separately testable:
+Stated so that each clause is separately testable.
+
+> **"The store" means every store population the broker opens — corrected in round 4.** The first
+> three rounds used the singular throughout, and the broker opens **three**: the long-term store,
+> the corpus store built by scanning the session directory, and the per-session stores. Only the
+> first was authenticated; content from all three reaches the model. Every P below binds to all
+> three, and to any population added later. Where a population cannot satisfy a clause, that is a
+> decision to record (§8 Q8), never a silent exemption.
 
 - **P1 — Authenticate before reading.** No byte of the table of contents, of any frame payload, of
   the lexical index, or of the vector index is read, and no derived artefact is written anywhere,
-  until the store's identity has been verified from a self-contained, authenticated header.
+  until that store's identity has been verified from a self-contained, authenticated header. **And
+  a derived copy of an authenticated region is not authenticated by its origin** — it must be
+  verified against the digest the origin was authenticated by, at every use (R11).
 - **P2 — Authenticate before writing.** A store that has not been admitted is never written to:
   not truncated, not repaired, not flushed, not compacted, not branded.
 - **P3 — Bind the label to the bytes, in both directions.** A valid identity cannot be moved onto
@@ -416,14 +431,18 @@ Stated so that each clause is separately testable:
   possession of a secret. Copying a public claim is not sufficient; neither is appending to a
   genuine store.
 - **P4 — No off switch on a pod-facing path.** There is no flag, environment variable, default
-  value, or omitted argument by which a pod-facing broker serves an unverified store.
+  value, or omitted argument by which a pod-facing broker serves an unverified store — **of any of
+  the three populations.** A population that is opened without an admission decision is an off
+  switch whether or not anyone typed one.
 - **P5 — Authenticate the transport.** A connection to the broker is authenticated, and its limits
   are stated rather than implied.
 - **P6 — Closure: a signed start with an unsigned bound is unsigned.** Every byte the reader's
   output depends on is reachable from one signed root by a chain of *authenticated* references, and
   every offset, length, count and **terminator** the reader consults is itself an authenticated
   input. A region is authenticated only when the signed root determines where reading **stops**, not
-  merely where it begins.
+  merely where it begins. **This binds the enumeration as well as the offsets:** the set of things
+  enumerated must itself have an authenticated bound. Round 4 found the map's bound — "the file" —
+  was assumed rather than established (§3.7, R10/R11).
 
 P1 and P2 are what Finding 1 breaks. P3 is Finding 2. P4 is Finding 3. P5 is the requirement the
 first review added. **P6 is the requirement the second and third reviews forced, and it is the one
@@ -435,6 +454,7 @@ that stops this document being a list of patches.**
 |---|---|---|---|
 | 2 (§1.6) | `header.footerOffset` — where to look for the footer | "highest generation found by scanning backwards from EOF" | attacker's footer wins |
 | 3 (§1.7) | `walCheckpointPos` / `walCommittedSeq` — where to start replay | "until the bytes stop looking like valid records" | attacker's mutations replay |
+| 4 (§3.7) | the region map's own scope — "regions of the file" | "the file", assumed rather than established | two populations and a temp copy sat outside it |
 
 Signing the next region each time would have found a third. §3.7 discharges P6 by enumerating
 **every** region of the file with a verdict for each, so that "is there another one?" is answered by
@@ -819,11 +839,63 @@ boundary is the same error one level up:
 | N3 | Generation pin file | **Advisory detector, not a boundary** — an attacker who can delete it resets it (§3.9) |
 | N4 | Broker socket | §4.5 — and its honest limit is that one UID reaches all of it |
 
+#### The map's own bound was unauthenticated — two rows added in round 4
+
+The preamble above warns that *"a region map that stops at the file boundary is the same error one
+level up"*, and then the map stopped at the file boundary. That is P6 applied to the enumeration
+instead of to an offset: **the bound on the map was "the file", and nothing authenticated said that
+was where the reader stops.** Two rows follow. Both were verified in round 4; neither changes the
+mechanism.
+
+| # | Region | Reader depends on it? | Bounded by | Verdict |
+|---|---|---|---|---|
+| R10 | **The other two store populations the broker opens** | Yes — content from both reaches the model | Nothing | **UNAUTHENTICATED — see below** |
+| R11 | **The temp copy of the lexical index** | Yes — it *is* the read path for the session's whole life | Nothing | **UNAUTHENTICATED — see below** |
+
+**R10 — the broker opens three store populations and authenticates one.** Verified:
+
+- **Long-term store** — receives the identity binding. The only authenticated population, and the
+  only one this design described until now.
+- **Corpus store** (`AgentBrokerService.swift:63`, `:2008-2027`). Built by enumerating
+  `sessionRootURL` and ingesting **every file with a `.wax` extension**
+  (`BrokerCorpusStore.swift:330-367`, recursive under `--recursive`), then opened through
+  `openAdhocMemory` (`:2711-2733`) with **no admission argument at all**. Dropping a file into that
+  directory is the documented ingestion path, not an exotic write; its content is merged and
+  returned by `corpus_search`.
+- **Per-session stores** (`VirtualSessionStore.swift:172-179`). `openExistingSessionMemory` fails
+  closed **only when the file is missing** — `guard FileManager.default.fileExists(...)` — and opens
+  any file that *is* there with no admission.
+
+So P1–P4 as previously written were not satisfied: they said "the store", and the broker opens
+three. §2 now defines the term. **§8 Q8 records the conflict this exposes**, which is a real design
+question and not a wording fix.
+
+**R11 — authenticated bytes are read back through an unauthenticated path.** The lexical index is
+copied out of the `.wax` file into `$TMPDIR/wax-fts5-<uuid>/fts.sqlite`, and the `DatabaseQueue`
+opened on **that path** (`FTS5SearchEngine.swift:63-73`) is the engine's only handle — every
+subsequent read goes through it (`:171`, `:211`, `:226`). The authenticated region is read exactly
+once, at open, to produce the copy; **every search for the rest of the session reads the copy.**
+
+This is the *same* temp copy §1.1 measured leaking: written before the identity check, readable by
+any same-user process, 5 of 5. Round 1 established it is a disclosure window. Round 4 establishes it
+is also the read path. **Signing a region does nothing if every read goes to an unsigned copy of
+it** — an attacker with same-user access edits the copy, not the store, and defeats every signature
+in this document without touching the file.
+
+The fix is a scope extension, not a mechanism change, and it follows from R4's existing verdict:
+the index blob is authenticated **in the file** by its TOC manifest checksum, so the copy must be
+verified against that same manifest digest at deserialization, and re-verified on use — or the
+materialisation must be removed. §3.4's ordering already forbids producing the copy before
+admission; R11 adds that producing it *after* admission is not sufficient on its own.
+
 #### The verdict
 
-**R2 is the only unauthenticated region that the reader's output depends on, and R7 is reachable
-only through R2.** After §3.8 the file has no unauthenticated region that can influence what a
-reader sees.
+Inside the file: **R2 was the only unauthenticated region the reader's output depends on, and R7 is
+reachable only through R2.** After §3.8 the file has no unauthenticated region that can influence
+what a reader sees.
+
+Outside it: **R10 and R11 are the two remaining gaps**, both scope rather than mechanism, and both
+now carrying verdicts above.
 
 Two things keep that from being a claim on my word:
 
@@ -1304,6 +1376,18 @@ red first:
 17. **Region-map completeness.** When any read is added to the open path, it must map to a row in
     §3.7 or add one. A read whose offset comes from outside that table is the defect this design
     exists to prevent.
+18. **Every store population, not just the long-term one.** Run tests 4, 13 and 16 against **all
+    three** populations — long-term, corpus, per-session. The round-4 defect was that "the store"
+    was singular while the broker opened three, so a suite that exercises one population and
+    generalises is the same error in test form. Add specifically: drop a foreign `.wax` file into
+    the session directory, run `corpus_search`, and assert its content is **not** returned
+    (`BrokerCorpusStore.swift:330-367` ingests by extension); and point `openExistingSessionMemory`
+    at a foreign file and assert refusal rather than the current missing-file-only guard.
+19. **The temp index copy is verified, not merely produced late.** Assert that the materialised
+    `fts.sqlite` is checked against the TOC manifest digest at deserialization, and that tampering
+    with the copy *after* a successful admission is detected on the next search. A test that only
+    checks the copy is produced after admission passes while the R11 hole is wide open — the copy is
+    the read path for the session's whole life, not a one-time artifact.
 
 ---
 
@@ -1326,17 +1410,57 @@ red first:
    (recommended — leaves `Constants.footerSize` and the scanner's stride arithmetic untouched), or
    widen the footer 64 → 128 bytes (simpler shape, touches a constant the backward scanner depends
    on). Both are breaking; only the blast radius differs.
-7. **WAL marker granularity (§3.8).** The design aligns markers with the durability boundary, which
-   under `.onCommit` means one marker per commit. If a future fsync policy makes individual records
-   durable, the marker frequency has to follow it or the authentication boundary drifts away from
-   the durability boundary — which is the assumption the whole §3.8 argument rests on. Worth a
-   decision now rather than a surprise later.
 6. **Commit-signature payload coverage (§3.6).** I recommend including `walCommittedSeq` and
    `footerOffset` on top of `{cert, pod, store, epoch, generation, tocHash}`. They are read from the
    accepted footer on the case-(b) recovery path, so leaving them out repeats §1.6's second
    instance — a field that looks covered and is not. Over-covering costs nothing; the only reason
    not to is if a recovery path legitimately needs to rewrite one, which I have not established.
    **Flagged rather than silently assumed.**
+
+7. **WAL marker granularity (§3.8).** The design aligns markers with the durability boundary, which
+   under `.onCommit` means one marker per commit. If a future fsync policy makes individual records
+   durable, the marker frequency has to follow it or the authentication boundary drifts away from
+   the durability boundary — which is the assumption the whole §3.8 argument rests on. Worth a
+   decision now rather than a surprise later.
+8. **How the three store populations get identity — and the branding conflict this exposes (§3.7
+   R10). This is the one genuinely unresolved question in the document.**
+
+   The corpus and per-session stores are opened with no admission today. Requiring one surfaces a
+   direct collision with a rule this design already states:
+
+   > §5.3: **"A broker never brands a store."** Branding is a provisioning act, and the current
+   > design lets a serving process perform it on any file that happens to have no live frames.
+
+   But **a per-session store has no certificate and is minted by the broker itself**, at
+   `session_start`, on demand. It cannot be provisioned offline by an authority that does not know
+   it will exist. So either the broker brands stores — which is the rule this document forbade,
+   with reason — or session stores need an identity that is not a certificate.
+
+   **I am not resolving this by picking one.** It is a real fork and it changes the shape of §3.3.
+   The options as I see them:
+
+   - **(a) Derive session-store identity from the long-term store's admitted identity.** The broker
+     already holds a writer key it was given; a session store minted under an admitted long-term
+     store is signed with that same key, binding it to the pod without a new certificate. Keeps
+     "never brand" intact for anything the authority provisioned, and makes the session store a
+     *derivative* rather than a peer. My weak preference, but it needs the derivation written out.
+   - **(b) A distinct short-lived certificate class** issued to the broker at launch, valid only for
+     minting session stores in one pod. Cleaner conceptually; adds a second certificate lifecycle
+     and a second thing that can expire mid-session.
+   - **(c) Session stores are never independently opened** — always reached through the admitted
+     long-term store's process, never by path. Narrowest change, but it has to be checked against
+     the reclaim, harvest and corpus-build paths, which do open them by path today.
+
+   **Corpus stores are a separate question with the same root**: the corpus is *derived* from files
+   found by scanning a directory, so its trustworthiness is bounded by the least trustworthy input
+   it ingested. Signing the corpus store says only that the broker built it — **it does not say the
+   inputs deserved to be there.** The honest options are to restrict ingestion to stores that
+   individually admitted, or to treat the corpus as untrusted-by-construction and stop returning it
+   as pod memory. **The second is a product decision, not a format one**, which is why it belongs
+   here and not in §3.
+
+   The required-argument mechanism (§3.4) will surface every one of these at compile time rather
+   than at runtime. **That is the mechanism working, not the mechanism answering.**
 
 ---
 
@@ -1346,6 +1470,10 @@ Replacing the current text in `Docs/Fork/STORE_IDENTITY.md`. Every sentence is w
 defensible against the tests in §7, and the final paragraph is load-bearing — it is what keeps the
 rest true.
 
+> **Scope note, and it is part of the claim:** "store" below means every store a pod-facing broker
+> opens. Where a population cannot yet satisfy this — see §8 Q8 — the claim must name it rather than
+> speak in the singular and let a reader generalise.
+>
 > A Wax store carries a signed identity in its file header. Before any table-of-contents byte, any
 > frame payload, or any search-index byte is read, and before the file is modified in any way, a
 > pod-facing broker reads only the 8 KiB header region and verifies a certificate issued by the
@@ -1370,6 +1498,11 @@ rest true.
 > The one thing an attacker with write access to the file can still do is **remove** recent
 > uncommitted work, which is indistinguishable from an earlier crash. They cannot add or alter
 > content.
+>
+> Derived copies count. Where the broker materialises an authenticated region — the search index is
+> copied out of the file and every subsequent search reads the copy — the copy is verified against
+> the same digest that authenticated the original, on every use. A signature over bytes nobody reads
+> would protect nothing.
 >
 > A store that fails verification is closed without being read further and without being modified —
 > not truncated, not repaired, not flushed, not branded.
@@ -1442,6 +1575,11 @@ Read at `cmux/phase2-store-identity` (`7faf8e6`), tree
 | 34 | A pending WAL record can name a payload anywhere in the file | **verified** — `Wax.swift:2560-2582`: `payloadOffset`, `payloadLength` and `storedChecksum` all come from the WAL record; this is how R2 reaches R7 |
 | 35 | Default fsync policy is `.onCommit` | **verified** — `WaxOptions.swift:28`; the basis for aligning the marker boundary with the durability boundary (§3.8) |
 | 36 | Whether replayed pending mutations are load-bearing in production | **COULD NOT ESTABLISH** — `.onCommit` suggests they may not be, but `CrashRecoveryTests.swift:218` asserts the behaviour and I did not trace every production path. §3.8 is written to be correct either way |
+| 37 | The broker opens three store populations and authenticates one | **verified** — long-term (identity-bound); corpus (`AgentBrokerService.swift:63`, `:2008-2027` → `openAdhocMemory` `:2711-2733`, no admission); per-session (`VirtualSessionStore.swift:172-179`) |
+| 38 | The corpus store ingests any `.wax` file found by scanning the session directory | **verified** — `BrokerCorpusStore.swift:330-367` enumerates the root (recursive under `--recursive`) and filters on `pathExtension == "wax"` (`isWaxStore`, `:365-367`) |
+| 39 | Per-session stores fail closed only on a MISSING file | **verified** — `VirtualSessionStore.swift:173-177`: `guard FileManager.default.fileExists(...) else { throw }`, then opens whatever is there |
+| 40 | The temp index copy is the live read path, not a one-time artifact | **verified** — the `DatabaseQueue` is constructed on the temp path (`FTS5SearchEngine.swift:63-73`) and is the engine's only handle; every read goes through it (`:171`, `:211`, `:226`) |
+| 41 | A per-session store is minted by the broker on demand | **verified** — `VirtualSessionStore.start(...)` (`:181+`); this is what collides with §5.3's "a broker never brands a store" (§8 Q8) |
 | 29 | Repair never touches the header region | **verified** — `Wax.swift:786-804` truncates only past the footer/pending-payload end, and `footerOffset ≥ walOffset + walSize ≥ headerRegionSize`, so `requiredEnd` can never fall inside the 8 KiB header region |
 
 ### Citation re-audit (after §1.6)
@@ -1481,3 +1619,9 @@ notice:
 **The test for this shape:** does the sentence describe a component, while the reader's next
 question is about its neighbour? If so, either extend the coverage or name the neighbour as
 uncovered. Never leave the reader to infer which one you meant.
+
+**Round 4 added a fourth instance, and it was mine at the level of the whole document:** the §3.7
+preamble warned that *"a region map that stops at the file boundary is the same error one level up"*
+— and the map then stopped at the file boundary. Writing the warning is not the same as heeding it.
+The instance is left in place, with the two rows that discharge it, rather than the warning being
+quietly reworded.
