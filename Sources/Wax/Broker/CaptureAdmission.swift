@@ -30,15 +30,19 @@ package enum CaptureAdmission {
             return CaptureAdmissionDecision(verdict: .admitOverride, reason: nil)
         }
 
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nonWhitespaceCount = content.reduce(into: 0) { count, character in
-            if !character.isWhitespace {
-                count += 1
-            }
-        }
-        if trimmed.isEmpty || nonWhitespaceCount < 12 {
-            return CaptureAdmissionDecision(verdict: .quarantine, reason: "degenerate_content")
-        }
+        // There is deliberately no length or emptiness rule here.
+        //
+        // An earlier version of this gate quarantined content below a character
+        // floor. That was wrong twice over, and both were measured rather than
+        // argued. First, length is anti-correlated with value in the seed corpus:
+        // the junk runs 218-295 non-whitespace characters (an agent explaining at
+        // length why it could not act) while legitimate content runs 48-123, and a
+        // bare ticket number is 9 -- so a floor rejects precisely what this store
+        // exists to remember, and it caught none of the four junk frames. Second,
+        // genuinely empty content is already refused upstream ("Content must not be
+        // empty"), so the rule was unreachable on the paths that matter.
+        //
+        // The two rules below are the ones that actually caught all four.
 
         if firstMatch(
             #"(?i)(I need permission to|I cannot access|I do not have access|I don't have access|I'm not able to|I am not able to|requires explicit authorization|I do not have the ability)"#,

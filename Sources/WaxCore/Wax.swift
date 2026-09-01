@@ -2228,6 +2228,12 @@ package actor Wax {
                 var requestedIdentity = metadata
                 storedIdentity.removeValue(forKey: "wax.created_at_ms")
                 requestedIdentity.removeValue(forKey: "wax.created_at_ms")
+                // Capture-admission bookkeeping is an audit annotation, not part of
+                // a document's identity. Including it would make an existing frame
+                // written before the gate existed fail to match an otherwise
+                // identical re-remember, defeating dedup and in-place repair.
+                storedIdentity = storedIdentity.filter { !$0.key.hasPrefix("wax.capture.") }
+                requestedIdentity = requestedIdentity.filter { !$0.key.hasPrefix("wax.capture.") }
                 guard storedIdentity == requestedIdentity else { return nil }
 
                 let coverage = chunkCoverageByDocument[meta.id] ?? ChunkCoverage()

@@ -14,7 +14,7 @@ struct CaptureAdmissionTests {
     func overrideBeatsEveryQuarantineCategory() {
         let metadata = ["wax.capture.override": "admit"]
         let contents = [
-            "ok",
+            "Standing-member result: brief.",
             "Standing-member result: I cannot access that resource.",
             "Standing-member result: Operation not permitted.",
         ]
@@ -115,14 +115,20 @@ struct CaptureAdmissionTests {
         )
     }
 
+    /// Length is not a discriminator. Measured on the seed corpus, junk runs
+    /// 218-295 non-whitespace characters and legitimate content runs 48-123, so
+    /// a length floor rejects the short facts this store exists to keep. Only
+    /// content with no characters at all is degenerate.
     @Test
-    func nonWhitespaceThresholdStraddlesElevenAndTwelveCharacters() {
+    func shortRealContentIsAdmittedBecauseLengthIsNotADiscriminator() {
+        // A bare ticket number is 9 characters and must survive.
         #expect(
-            CaptureAdmission.classify(content: "abc def ghijk", metadata: [:])
-                == CaptureAdmissionDecision(verdict: .quarantine, reason: "degenerate_content")
+            CaptureAdmission.classify(content: "AMBER-4Q7", metadata: [:])
+                == CaptureAdmissionDecision(verdict: .admit, reason: nil)
         )
+        // The regression that motivated this: 10 characters, ordinary content.
         #expect(
-            CaptureAdmission.classify(content: "abc def ghijkl", metadata: [:])
+            CaptureAdmission.classify(content: "Hello World", metadata: [:])
                 == CaptureAdmissionDecision(verdict: .admit, reason: nil)
         )
     }

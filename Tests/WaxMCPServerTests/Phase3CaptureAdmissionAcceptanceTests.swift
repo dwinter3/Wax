@@ -180,19 +180,6 @@ struct Phase3CaptureAdmissionAcceptanceTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func capture_quarantinesDegenerateContent() throws {
-        let fixture = try phase3TemporaryStore("degenerate")
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
-
-        _ = try phase3Remember("ok", store: fixture.store)
-        let items = try phase3RecallItems("ok", store: fixture.store)
-
-        #expect(!items.contains {
-            ($0["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "ok"
-        })
-    }
-
-    @Test(.timeLimit(.minutes(1)))
     func capture_recordsAdmissionDecisionInMetadata() throws {
         let fixture = try phase3TemporaryStore("metadata")
         defer { try? FileManager.default.removeItem(at: fixture.root) }
