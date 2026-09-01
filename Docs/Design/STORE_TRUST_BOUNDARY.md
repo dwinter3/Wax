@@ -12,11 +12,20 @@ cited to file and line. Claims are marked **verified** (read the code), **measur
 was run, with controls), or **inferred**. Where I could not establish something — or deliberately
 did not measure it — it says so.
 
-**One claim in §1 has been narrowed since the first draft of this document.** The plaintext index
-exposure is a ~50–100 ms **race**, not a durable on-disk residue: the copy is created on 5 of 5
-rejected opens and read back in the clear, but it survives 0 of 5 clean process exits. §1.1 carries
-the measurement, the controls, and what the correction does and does not change about the proposal.
-The proposal is unchanged; its justification is.
+**Two corrections have been made since the first draft. Both are recorded rather than folded in
+silently, because how each was found matters more than the fix.**
+
+1. **The plaintext index exposure was narrowed** from a durable on-disk residue to a ~50–100 ms
+   **race**: the copy is created on 5 of 5 rejected opens and read back in the clear, but survives
+   0 of 5 clean exits. §1.1 has the measurement and controls. Proposal unchanged; justification
+   sharpened.
+2. **§3 was structurally wrong and did not close Finding 2.** It signed the file *header*, citing
+   `Wax.swift:673` as an already-implemented content binding. **That citation does not say what it
+   was said to say** — the header is advisory, the footer is authoritative, and the attack survived
+   the redesign verbatim with no key required. Found by a reviewer **checking the citation rather
+   than the argument**. §1.6 documents the defect and the attack; §3.1, §3.2, §3.4, §3.5 and the
+   new §3.6 are the corrected design. Every other "already implemented" claim in this document has
+   since been re-audited line by line — results in the appendix.
 
 ---
 
@@ -266,6 +275,71 @@ claim and public-key **file paths**, not their contents. Rotating a claim in pla
 restarting, leaves a running daemon serving under the superseded identity at the same socket
 address. §4.4 fixes that by keying on digests.
 
+### 1.6 The header is advisory; the footer is authoritative
+
+**This section exists because the first version of this design was wrong, and it was wrong in a way
+worth recording.** §3.4 claimed the header→TOC binding was "already implemented" and cited
+`Wax.swift:673`. A reviewer checked the citation rather than the argument. The line does not say
+what I said it said.
+
+What is actually there, verified by reading the whole open path:
+
+- **`:673`** — `guard header.tocChecksum == fastFooter.footer.tocHash else { return true }` sits
+  inside a `-> Bool` closure named `shouldScanForNewerFooter`. A mismatch means **"go and look for a
+  newer footer"**, not "refuse".
+- **`:714`** — `header.tocChecksum = footerSlice.footer.tocHash`. **The field is overwritten from
+  the footer before anything consumes it.**
+- **`:710`** — the variable is named `selectedHeaderWasStale`. The architecture's own vocabulary
+  says the header is a hint.
+
+A grep of the whole file for `tocChecksum` returns exactly two open-path mentions: `:673`, a scan
+predicate, and `:714`, an assignment. **There is no comparison anywhere on the open path that
+refuses a store because the header disagrees with the footer.**
+
+#### The attack that survived the first design, verbatim, still with no key
+
+Copy the victim's genuinely-signed store — readable, same user, the adversary model this design
+already assumes. Append attacker frames, an attacker TOC, and a footer carrying a higher generation
+and a matching `tocHash`. **Do not touch the header page at all.**
+
+Then, step by step against the code:
+
+1. Steps 1–5 of the proposed admission sequence **pass**. The header checksum verifies and the
+   signature verifies, because every signed input is byte-unchanged.
+2. `fastFooter` resolves to the *original* footer at `header.footerOffset` (`:659`).
+3. `shouldScanForNewerFooter` returns `true`, because `fileSize == expectedEnd` fails — the file
+   grew (`:674-675`).
+4. `findLastValidFooter` scans backwards from EOF and finds the **attacker's** footer; it passes
+   `hashMatches` because the attacker made it self-consistent (`FooterScanner.swift:29-48`).
+5. `newerFooter` reduces the candidates by generation and the attacker's wins (`:650-657`).
+6. `WaxTOC.decode(from: footerSlice.tocBytes)` yields the **attacker's** TOC (`:707`).
+7. Every frame then verifies correctly — against the attacker's checksums.
+
+The store is admitted, and its content is the attacker's. Signing the header alone bought nothing,
+because the header is not what the reader ends up trusting.
+
+#### The same root, second instance: the signing payload was too narrow
+
+The §3.2 payload covered `pod_id`, `store_id`, `epoch`, `file_generation`, `toc_checksum` and the
+certificate digest — two of the pre-existing header's thirteen fields. Everything else stayed
+attacker-controlled *after a passing signature*: `footerOffset`, `walOffset`, `walSize`,
+`walWritePos`, `walCheckpointPos`, `walCommittedSeq`, and the entire seven-field replay snapshot —
+**whose own `footerOffset` is fed in as a second footer candidate** (`:661-666`).
+
+The first draft excused this by saying those bytes are "already covered by the existing header
+checksum". That sentence was true and misleading in the same breath: `headerChecksum` is an
+**unkeyed** SHA-256 (`WaxHeaderPage.swift:318-330`). It detects damage. It cannot detect forgery,
+because anyone who edits the page simply recomputes it. An implementer would have read that sentence
+as protection. It has been removed.
+
+#### The lesson, recorded because it is the same class this document is about
+
+The reviewer found this by **checking a citation, not by checking the reasoning**. The logic built
+on `:673` was sound; the line did not support it. Accordingly I re-audited every remaining
+"already implemented / already enforced / verified on read" claim in this document line by line
+rather than in bulk — results in the appendix, including the ten checksum sites, which do hold.
+A citation is an assertion about someone else's code, and it decays the same way a summary does.
+
 ---
 
 ## 2. The property to be established
@@ -277,8 +351,10 @@ Stated so that each clause is separately testable:
   until the store's identity has been verified from a self-contained, authenticated header.
 - **P2 — Authenticate before writing.** A store that has not been admitted is never written to:
   not truncated, not repaired, not flushed, not compacted, not branded.
-- **P3 — Bind the label to the bytes.** A valid identity cannot be moved onto different content
-  without possession of a secret. Copying a public claim is not sufficient.
+- **P3 — Bind the label to the bytes, in both directions.** A valid identity cannot be moved onto
+  different content, **and different content cannot be appended to a valid identity**, without
+  possession of a secret. Copying a public claim is not sufficient; neither is appending to a
+  genuine store.
 - **P4 — No off switch on a pod-facing path.** There is no flag, environment variable, default
   value, or omitted argument by which a pod-facing broker serves an unverified store.
 - **P5 — Authenticate the transport.** A connection to the broker is authenticated, and its limits
@@ -287,36 +363,53 @@ Stated so that each clause is separately testable:
 P1 and P2 are what Finding 1 breaks. P3 is Finding 2. P4 is Finding 3. P5 is the requirement the
 review added.
 
+**P3's second clause is new, and it is why §3 was rewritten.** The first version of this design
+satisfied only the first clause: it stopped a certificate being moved onto a foreign store, and did
+nothing about content being appended to a genuine one. Both directions have to hold, because
+whichever one is left open is the one that gets used. §1.6 is the worked example.
+
 ---
 
 ## 3. Design
 
 ### 3.1 The insight the design rests on
 
-Wax already has a complete, **enforced** integrity chain from the file header down to every payload
-byte. It is only missing a signature at the root.
+> **Rewritten after review.** The first version of this section said the enforced chain runs *from
+> the header down*, and §3.4 rested on it. That was wrong, and it made the whole design forgeable —
+> see §1.6. The chain is real, but it is rooted at the **footer**. Everything below is the corrected
+> version.
+
+Wax already has a complete, **enforced** integrity chain — from the **footer** down to every payload
+byte. It is missing a signature at that root, and the header is not that root.
 
 ```
-header page (4 KiB, duplicated A/B)
-  headerChecksum  = SHA-256 over the page with the checksum field zeroed   [WaxHeaderPage.swift:318-330]
-  tocChecksum     = SHA-256 of the encoded TOC                             [Wax.swift:508-532]
+footer (64 B, located by backward scan from EOF)          [FooterScanner.swift:20-70]
+  tocHash  — verified against the TOC bytes on every open  [WaxFooter.swift:69-83, hashMatches]
       └── TOC
-            frames[].checksum / .storedChecksum   (32 B each)              [FrameMeta.swift:27,122-129]
-            indexes.lex.checksum                  (the FTS index bytes)    [IndexManifests.swift:4-9]
+            frames[].checksum / .storedChecksum   (32 B each)   [FrameMeta.swift:27,122-129]
+            indexes.lex.checksum                  (the FTS index bytes) [IndexManifests.swift:4-9]
             indexes.vec.checksum                  (the vector index bytes)
             timeIndex.checksum, segmentCatalog entries
+
+header page (4 KiB, A/B)  — ADVISORY. A hint about where the footer is.
+  headerChecksum — unkeyed SHA-256 over the page          [WaxHeaderPage.swift:318-330]
+  tocChecksum    — OVERWRITTEN from the footer at open    [Wax.swift:714]
 ```
 
-Every one of those is **verified on read**, not merely recorded — `Wax.swift` raises
-`checksumMismatch` at lines 2510, 2528, 2555, 2579, 2709 (lex index), 2783 (vec index), 2990, 2994,
-3016 and 3038 (segments).
+Every checksum in the footer-rooted chain is **verified on read**, not merely recorded. I audited
+all ten sites rather than citing them in bulk, and all ten are genuine `guard … else { throw }`
+refusals: `Wax.swift:2510, 2528, 2555, 2579` (frames), `2709` (lex index), `2783` (vec index),
+`2990, 2994, 3016` (frames on the maintenance path), `3038` (segments). The footer→TOC link is a
+real refusal too (`hashMatches`, and `FooterScanner.swift:48` rejects any candidate that fails it).
 
-So the content root already exists in substance: `tocChecksum` transitively commits to every frame
-payload and both index blobs. It is unsigned, and it is not consulted before the store is opened.
+**What is *not* enforced is the header→TOC link.** There is no comparison anywhere on the open path
+that refuses a store because the header disagrees with the footer. §1.6 documents this in full.
 
-**Consequence: no new Merkle tree is needed.** P3 is achieved by signing a header that already
-commits to the content. The unused `merkleRoot` field stays unused, or is retired; adding a second
-tree would be work for a property the first one already provides.
+**Consequence: no new Merkle tree is needed — but the signature has to go on the footer, not only
+the header.** P3 is achieved by signing the root the reader actually trusts. That is the single
+correction that separates this version of the design from the one that was blocked. The unused
+`merkleRoot` field stays unused; adding a second tree would be work for a property the first one
+already provides.
 
 ### 3.2 Format v1.1 — the Store Identity Block
 
@@ -343,31 +436,48 @@ Proposed layout, inside each header page:
 v1.0 binary refuses a v1.1 store rather than ignoring the identity block, and a v1.1 binary refuses
 a v1.0 store except on the one explicitly-named legacy path in §5.
 
-The signing payload is a canonical, length-prefixed encoding of exactly:
+#### Remedy 1 — sign the whole page, not a field selection
+
+> **Revised after review.** The first version signed six named values. That left eleven header
+> fields malleable behind a passing signature, including `footerOffset` and the whole replay
+> snapshot. See §1.6.
+
+**The signature covers the entire 4096-byte header page, with the `header_signature` bytes and the
+`headerChecksum` bytes zeroed, plus a domain-separation prefix:**
 
 ```
-"wax-store-header-v1" ‖ certificate_digest ‖ pod_id ‖ store_id
-                      ‖ epoch ‖ file_generation ‖ toc_checksum
+Ed25519_sign( "wax-store-header-v1\0" ‖ page[0..4096]
+              with page[104..136]  (headerChecksum)   := 0
+              and  page[256..320]  (header_signature) := 0 )
 ```
 
-`toc_checksum` is the existing header field. `file_generation` is the existing monotonic
-`fileGeneration` (`WaxHeaderPage.swift:57`). Both are already there; the signature simply commits to
-them. `headerPageGeneration` is deliberately **excluded** so that an A/B page flip does not
-invalidate a signature that has not otherwise changed — but see §7 Q3, this needs a second opinion.
+Nothing in the page stays malleable. `formatVersion`, `footerOffset`, `walOffset`, `walSize`, the
+WAL cursors, `fileGeneration`, `tocChecksum`, `headerPageGeneration`, the seven-field replay
+snapshot, the certificate, and every reserved byte are all inputs. A reserved byte that is zero
+today is signed as zero, so a future field cannot be smuggled into an old signature.
 
-**Two properties of that placement, both verified against `WaxHeaderPage.swift:317-330`.**
+Three consequences an implementer needs, all load-bearing:
 
-First, `computeHeaderChecksum` hashes the **entire** 4096-byte page (with only the 32 checksum bytes
-zeroed), so the identity block at 208+ is already covered by the existing header checksum the moment
-it is written. A block corrupted in transit is caught by the cheap existing check before any
-signature verification runs — the failure modes stay distinguishable (`checksumMismatch` = damage,
-signature failure = a claim that does not belong).
+1. **`headerPageGeneration` is now signed.** §8 Q3 asked whether to exclude it so an A/B flip would
+   not invalidate an unchanged signature. Whole-page signing answers the question by dissolving it:
+   include everything, and accept that **every header write re-signs**. That is the correct
+   trade — a rule with an exception is a rule an attacker aims at.
+2. **Every header write must hold the writer key**, and there are three write sites, not one:
+   `Wax.swift:534/538` (create), `:3115` `writeHeaderPage` (commit), and `:3107`
+   `persistReplaySnapshotOnSelectedHeaderPage` — which writes the header **outside a commit**, and
+   **in place on the selected page** rather than alternating. That third site is easy to miss and it
+   is the one that would ship an unsigned header.
+3. **The ordering is fixed and one-directional.** The signing payload excludes `headerChecksum`, and
+   `headerChecksum` covers the signature. So: fill every field → sign → place the signature →
+   compute the checksum over the finished page. On read, the mirror: checksum, then certificate,
+   then signature. There is no circularity, but only in that order.
 
-Second, and this is the part an implementer can get backwards: the signing payload does **not**
-include `headerChecksum`, and `headerChecksum` **does** cover the signature. So the order is fixed
-and one-directional — fill every field, sign, write the signature into the page, then compute the
-header checksum over the finished page. On read it is the mirror: verify the header checksum first,
-then the certificate, then the signature. There is no circularity, but only in that order.
+**What `headerChecksum` does and does not do.** It is an *unkeyed* SHA-256
+(`WaxHeaderPage.swift:318-330`). It distinguishes damage from health, so a corrupted identity block
+still fails cheaply and legibly before signature verification runs. **It is not protection against
+an attacker**, who simply recomputes it. The first draft of this document said the identity block
+was "already covered by the existing header checksum" and left it there; that phrasing invited
+exactly the wrong inference and has been removed.
 
 ### 3.3 Two keys, two jobs
 
@@ -427,12 +537,38 @@ Ordered open sequence. Steps 1–5 touch only the first 8192 bytes and are all r
    the expected pod, `store_id` matches the certificate, `not_before ≤ now ≤ not_after`,
    `epoch ≥ minimumEpoch`.
 5. Verify `header_signature` with the certificate's `store_writer_public_key` over the §3.2 payload.
-   Check `file_generation` against the rollback pin (§3.6).
-6. **Only now** re-open read-write (or upgrade the descriptor), take the `flock`, replay the WAL,
-   decode the TOC and check `SHA256(toc) == header.tocChecksum` (already implemented,
-   `Wax.swift:673`).
-7. **Only now** may repair truncate run.
-8. **Only now** may a session open, the FTS index deserialize, or vectors load.
+   Check `file_generation` against the rollback pin (§3.7).
+6. **Only now** re-open read-write (or upgrade the descriptor), take the `flock`, and select a
+   footer — **under Remedy 2 below, which is the step the first draft got wrong.**
+7. Decode the TOC from the accepted footer and verify it (`hashMatches`, already enforced —
+   `WaxFooter.swift:69-83`, `FooterScanner.swift:48`).
+8. **Only now** may repair truncate run.
+9. **Only now** may a session open, the FTS index deserialize, or vectors load.
+
+#### Remedy 2 — footer selection is constrained to the signed values
+
+> **This replaces a claim that was simply false.** The first draft said step 6 was "already
+> implemented" at `Wax.swift:673`. There is no such check; §1.6 has the detail. Today's selection
+> logic takes the highest-generation valid footer found by a backward scan and then *overwrites the
+> header* to match it (`:707-714`). A signed header that can be overridden by a backward scan is
+> not an anchor.
+
+A footer is accepted only in one of two cases:
+
+- **(a) Exact match.** Its `generation` and `tocHash` equal the signed header's `file_generation`
+  and `toc_checksum`. This is the ordinary path, and no scan is needed to reach it.
+- **(b) Signed successor.** It carries a valid **commit signature** (§3.5) by the same store writer
+  key, over a `generation` strictly greater than the signed header's. This is the crash window, and
+  §3.6 is entirely about it.
+
+Anything else is refused (`store_footer_unauthenticated`). In particular the backward scan may
+still *find* candidates — it just cannot *promote* one. And `header.tocChecksum` is never
+overwritten from a footer before the footer has been accepted; on the case-(b) path the header is
+updated only after the successor's signature verifies.
+
+The replay-snapshot footer candidate (`Wax.swift:661-666`) is subject to the same rule. It stops
+being an independent injection vector for a second reason too: after Remedy 1 the snapshot's own
+`footerOffset` is a signed field, so an attacker cannot point it anywhere.
 
 Two properties fall out that are worth naming because they are what make the ordering safe rather
 than merely different:
@@ -449,26 +585,133 @@ than merely different:
 `try?`-swallowed close of a half-built orchestrator, because no orchestrator exists yet. This is a
 rule, not an implementation note, and §6 makes it a test.
 
-### 3.5 Writing
+### 3.5 Writing — two signatures per commit
 
-Every commit that changes `tocChecksum` or `fileGeneration` must re-sign the header page before it
-is written. The signing point is the existing header-write path — `Wax.swift:1791-1846`, where
-`tocChecksum` is already recomputed and assigned into the header, and `:3105-3115`, which computes
-the A/B page offset. One signature per commit; an Ed25519 sign is on the order of tens of
-microseconds against a commit that already does an `fsync`, so this is not expected to be a
-measurable cost (**inferred** — must be measured, §6).
+> **Revised after review.** The first draft signed only the header. Remedy 2 needs the footer to be
+> independently authenticated, because the footer is what the reader trusts and what a crashed store
+> is left holding.
 
-Writers must therefore hold the store writer key. A reader-only broker does not, and should not, be
-given it.
+Each commit produces **two** signatures by the same store writer key:
 
-### 3.6 Rollback
+**The commit signature**, over the root the reader actually uses:
+
+```
+Ed25519_sign( "wax-commit-v1\0" ‖ certificate_digest ‖ pod_id ‖ store_id
+                                ‖ epoch ‖ generation ‖ toc_hash )
+```
+
+`store_id` and `pod_id` are in the payload deliberately: without them a genuinely-signed footer
+from store X could be spliced onto store Y, which is the transplant attack wearing a different hat.
+
+**Where it lives.** The footer is exactly 64 bytes and full — magic(8) + `tocLen`(8) + `tocHash`(32)
++ `generation`(8) + `walCommittedSeq`(8) (`WaxFooter.swift:4-10`, `Constants.footerSize = 64`). A
+64-byte signature does not fit. Since v1.1 is already a breaking format change, the cleanest option
+is a **fixed 96-byte signed commit record written immediately before the footer**, with `tocLen`
+continuing to cover only the TOC. `FooterScanner` then requires a valid commit record adjacent to
+any footer it returns, which has a useful side effect: a v1.0 footer no longer scans as valid under
+a v1.1 binary, so the fail-closed version boundary extends to the scan path for free.
+*(The alternative — widening the footer to 128 bytes — is listed as §8 Q5; it is simpler but
+changes a constant that the scanner's stride arithmetic depends on.)*
+
+**The header signature** (§3.2) is then a *fast-path anchor*: it lets steps 1–5 admit or refuse the
+store from one 8 KiB read without scanning, and it pins every other header field. It is not the only
+root, and after this revision it is not load-bearing for content binding on its own.
+
+**Write order, which is now security-relevant and not merely durability-relevant:**
+
+1. Write payloads and the TOC.
+2. Compute `tocHash`; **sign the commit record**; write record + footer; `fsync`.
+3. **Sign the header page**; write it (alternating A/B); `fsync`.
+
+**Cost.** Two Ed25519 signs per commit. Signing is on the order of tens of microseconds against a
+commit that already performs two `fsync`s, so I expect this to be unmeasurable — **but that is an
+inference and §7 test 7 requires it measured or withdrawn.** Note the frequency is higher than
+"per commit" alone: `persistReplaySnapshotOnSelectedHeaderPage` (`Wax.swift:3103-3111`) writes a
+header outside any commit and must also sign.
+
+Writers must hold the store writer key. A reader-only broker does not, and must not, be given it.
+
+### 3.6 The crash window — where the two rules collide
+
+This is the part that needed design rather than a rule, and it is where a careless answer reopens
+the whole hole.
+
+**The conflict is real and it is tested.** `Tests/WaxCoreTests/CrashRecoveryTests.swift:104` is
+titled *"Simulate crash window where latest footer is durable but header pages still point to old
+footer"*: it restores the old header pages over a store whose newer footer is durable, reopens, and
+asserts the newer frame is recovered. That is deliberate, load-bearing behaviour — it is what makes
+a power cut lose nothing. Under a naive Remedy 2, that store becomes **unopenable** and its last
+committed transaction is lost.
+
+**Why no purely local rule can separate the two cases.** State it plainly, because every tempting
+shortcut dies here:
+
+> A legitimate crash leaves a footer at generation *N+1* with a signed header at *N*.
+> The append attack leaves a footer at generation *N+k* with a signed header at *N*.
+> **From the file alone these are indistinguishable** — the attacker simply chooses *k = 1*.
+
+Not by generation distance, not by content, not by file size, not by "is the extra region
+plausible". Any rule that admits the crash case on file-local evidence admits the attack. **This is
+why the answer had to change the write protocol rather than the read rule.**
+
+#### The resolution
+
+Remedy 2 case (b) is exactly this window, and the commit signature is what makes it safe:
+
+- **Legitimate crash.** The footer at *N+1* was signed **before the crash**, at commit time, by a
+  writer that legitimately held the key. It verifies. The store opens, recovers the transaction, and
+  the tested behaviour is preserved. On the next write the header catches up naturally.
+- **Append attack.** The attacker's footer carries **no valid commit signature**, because producing
+  one requires the store writer key. It is refused. The store's real state — the one its signed
+  header names — is what opens.
+
+Note what this does *not* require: **no re-signing step at recovery time, and no key needed to
+open.** The signature that rescues a crashed store was produced before the crash. A reader with only
+the issuer public key can verify it. That was the property worth designing for, and it is why this
+resolution is better than the alternatives below rather than merely different.
+
+#### What this costs, honestly
+
+- **The write path changes.** This is not a read-side fix; every commit now signs twice, and the
+  format grows a record. That is the real price, and it is why this is P2 work and not a patch.
+- **`walCommittedSeq` and `footerOffset` in case (b) come from the signed footer**, not the stale
+  header. They must be taken from the accepted footer and the commit-signature payload must be
+  understood to *not* cover them — the footer's own 64 bytes are covered by adjacency to the signed
+  record plus `tocHash`, but an implementer should treat `walCommittedSeq` as attacker-influenceable
+  in case (b) unless it is added to the commit payload. **Recommendation: add `walCommittedSeq` and
+  `footerOffset` to the commit signing payload.** Flagged rather than silently assumed — it is the
+  same "which fields are actually covered" mistake as §1.6's second instance, and I would rather
+  over-cover.
+- **A store crashed *mid-footer-write*** has a partial/invalid footer, which today is skipped by the
+  scanner and the previous footer wins. That is unchanged and still correct.
+
+#### The cases this does *not* rescue, and what happens to them
+
+Stated explicitly so nobody builds a "recovery mode" to cover them:
+
+| Case | Disposition |
+|---|---|
+| Crashed store, footer signed | **Opens** — Remedy 2 case (b). No operator action. |
+| Store adopted from v1.0 whose footer predates signing | Refused. Requires `wax-cli store adopt` (§5.2), which holds the writer key and re-signs. One-time. |
+| Genuine corruption of the commit record | Refused. Requires `wax-cli store recover`, which **must hold the writer key** and re-signs after verifying the full checksum chain. |
+| Append attack | Refused. Always. |
+
+**The escape hatch is priced, not hidden.** `store recover` is a real re-signing operation by a
+key-holder, it is interactive and audited, and it emits a receipt like `adopt` does. It is *not* a
+relaxation of Remedy 2 and must never be reachable automatically, from a broker, or from a
+configuration flag. **If a future change makes recovery automatic, the hole is back under a nicer
+name** — that sentence belongs in the code comment above the function.
+
+### 3.7 Rollback
 
 The signature makes forgery hard and says nothing about freshness. An attacker holding an **older,
 genuinely signed** copy of the same store can present it, and every check in §3.4 passes.
 
 Defence: `file_generation` is monotonic and signed. The broker keeps a small 0600 pin file per
 `store_id`, outside the store, recording the highest generation it has admitted, and refuses a
-lower one (`store_identity_rollback`). Honest limits, stated rather than buried:
+lower one (`store_identity_rollback`). The pin must be checked against the **finally accepted**
+generation, which on a case-(b) open is the footer's, not the header's. Honest limits, stated
+rather than buried:
 
 - A **first** open has nothing to compare against. Trust-on-first-use, unless the provisioning
   receipt records the generation at issue time — which it should, and which the `issue` command
@@ -478,7 +721,7 @@ lower one (`store_identity_rollback`). Honest limits, stated rather than buried:
 
 This is deliberately the weakest part of the design and is called out as such.
 
-### 3.7 Confidentiality — explicitly out
+### 3.8 Confidentiality — explicitly out
 
 This design authenticates. It does not encrypt. Anything that can read the file can read its bytes
 without going through a broker, exactly as `Docs/Fork/STORE_IDENTITY.md` "Boundary" already admits.
@@ -616,7 +859,7 @@ Behaviour:
 4. Writes the identity block and signature into **both** header pages, bumps `specMinor` to 1, and
    drops the legacy `wax_store_identity` system frame if present.
 5. Prints a receipt: store id, pod id, certificate digest, epoch, `file_generation` at adoption,
-   and the file's SHA-256 before and after. The generation goes in the receipt so §3.6's pin has a
+   and the file's SHA-256 before and after. The generation goes in the receipt so §3.7's pin has a
    trustworthy origin.
 
 Reverse direction: none. There is no un-adopt. Rollback is restoring the pre-adoption copy, which
@@ -662,6 +905,12 @@ Reordering *cannot* produce the property, for reasons that are independent of or
   decode a TOC you have not authenticated in order to learn where the claim lives. That is a
   smaller surface than an FTS spill, but it is not "before any content is read", and it cannot be
   made so while the identity lives in a frame.
+- **The append attack defeats a reordered check completely** (§1.6). A reordered `bindStoreIdentity`
+  reads the identity frame *from the TOC the footer selected* — which on an appended store is the
+  attacker's TOC. The reordered check would find the attacker's copy of the legitimate claim, in
+  the attacker's table, and pass. **Reordering makes this attack no harder at all.** This is the
+  strongest single argument for closing PR #2 rather than reworking it: its central mechanism is
+  not merely mistimed, it is anchored to the wrong structure.
 
 So: reordering is a **mitigation worth landing**, not a rescue. The reviewer's conclusion —
 redesign before storage-format code — stands. The reasoning needs the correction above, because
@@ -767,14 +1016,14 @@ one phase and not three.
 
 **P3 — Make it mandatory.**
 Non-optional admission at every entry point (§4.1), `--direct-store` gated (§4.2), provenance
-enforced by the MCP layer (§4.3), the rollback pin (§3.6). Defensible: v1.1 exists, so requiring it
+enforced by the MCP layer (§4.3), the rollback pin (§3.7). Defensible: v1.1 exists, so requiring it
 is now possible without breaking every path at once.
 
 **P4 — Transport.**
 Peer-credential check, connection token, socket keyed on digests (§4.4), and the recorded decision
 from §4.5's A/B/C.
 
-**P5 — Confidentiality.** A separate decision with its own justification (§3.7). Not part of this
+**P5 — Confidentiality.** A separate decision with its own justification (§3.8). Not part of this
 property and not part of the claim.
 
 ### Proof obligations
@@ -804,14 +1053,42 @@ red first:
 3. **Transplant.** Build a store containing attacker-chosen frames plus a byte-exact copy of pod A's
    valid claim/certificate, present it to A's broker, assert refusal. Must be red today — this is
    Finding 2's missing test, and its absence is why the property was believed.
-4. **No default-off.** Launch each pod-facing entry point with every identity option omitted; assert
+4. **APPEND ATTACK — the test that would have caught §1.6, and the one this design most needs.**
+   Take a store that is *genuinely signed and legitimately admitted*. Append attacker frames, an
+   attacker TOC, and a footer with a **higher generation** and a matching `tocHash`. **Do not touch
+   the header page.** Assert refusal, and assert specifically that the served TOC is the *original*
+   one, not the appended one. Two properties this test must have, both learned the hard way:
+   - It must **fail against the first version of this design** (which it does — that design admits
+     the store). A test that passes against the broken design is testing something else.
+   - It must assert on the **content actually served**, not on the absence of an error. A design
+     that admitted the store while logging a warning would pass a weaker assertion.
+5. **Crash-window recovery must stay green.** `CrashRecoveryTests.swift:104` and its siblings are a
+   REGRESSION gate for this change, not optional coverage: restore old header pages over a durable
+   newer footer and assert the newer frame is still recovered. If Remedy 2 is implemented without
+   the commit signature, this test goes red — **and that red is the correct alarm**, not a test to
+   relax. Anyone tempted to loosen it should read §3.6 first.
+6. **No default-off.** Launch each pod-facing entry point with every identity option omitted; assert
    each refuses to start. One case per entry point, enumerated, because the defect was that one
    entry point differed from the others.
-5. **Rollback.** Admit generation N, then present a genuinely-signed generation N−1; assert refusal.
-6. **Adopt refuses a corrupt source.** Corrupt one frame payload byte, run `store adopt`, assert it
+7. **Rollback.** Admit generation N, then present a genuinely-signed generation N−1; assert refusal.
+   Include the case-(b) variant: a signed footer at N−1 against a signed header at N must also be
+   refused (strictly-greater, not merely different).
+8. **Cross-store footer splice.** Take a genuinely-signed footer + TOC from store X and append it to
+   store Y. Assert refusal. This is what puts `store_id` and `pod_id` in the commit-signature
+   payload; without them the case-(b) path would accept it.
+9. **Adopt refuses a corrupt source.** Corrupt one frame payload byte, run `store adopt`, assert it
    refuses rather than signing.
-7. **Commit cost.** Measure signing overhead per commit against the existing `fsync`. §3.5 asserts
-   it is not measurable; that is an inference and must be measured or withdrawn.
+10. **Every header write is signed.** Assert for all three write sites — create, commit, and
+    `persistReplaySnapshotOnSelectedHeaderPage` (`Wax.swift:3103-3111`), which writes outside a
+    commit. Enumerate the sites in the test rather than exercising one and assuming; the
+    replay-snapshot site is the one an implementation will miss.
+11. **Commit cost.** Measure the signing overhead per commit against the existing `fsync`s. §3.5
+    asserts two Ed25519 signs are unmeasurable at that scale; that is an inference and must be
+    measured or withdrawn.
+12. **Citation audit as a standing obligation.** Every "already implemented / already enforced"
+    claim in this document was re-checked line by line after §1.6. Any future revision that adds
+    such a claim re-runs that audit. The failure mode is not bad reasoning — it is sound reasoning
+    on a citation that decayed or never said what it was said to say.
 
 ---
 
@@ -823,13 +1100,23 @@ red first:
 2. **Store writer key custody (§3.3).** File at 0600 beside the store, or macOS Keychain with an
    access-control list? The file is simpler and matches current practice; the Keychain is the only
    option that puts the key somewhere a sibling agent under the same UID cannot trivially read.
-3. **`headerPageGeneration` in the signing payload (§3.2).** Excluded so an A/B flip does not
-   invalidate an otherwise-unchanged signature. I am not confident this is right and would like it
-   reviewed specifically — if a flip can occur without a `tocChecksum` or `fileGeneration` change,
-   excluding it is correct; if it cannot, including it is strictly safer.
+3. ~~**`headerPageGeneration` in the signing payload.**~~ **RESOLVED by the review.** It was
+   excluded to spare an A/B flip from invalidating an unchanged signature. Remedy 1 signs the whole
+   page, which answers the question by dissolving it: everything is signed, every header write
+   re-signs. A signature with a carve-out is a signature with a target on the carve-out.
 4. **Upstream.** The version bump is a permanent, non-retirable fork divergence. Offer v1.1 upstream
    as a spec proposal, or hold it as fork-only? The epic's fork-governance section says offer
    generally useful changes but never depend on acceptance; this qualifies as generally useful.
+5. **Where the commit signature lives (§3.5).** A 96-byte signed record before the footer
+   (recommended — leaves `Constants.footerSize` and the scanner's stride arithmetic untouched), or
+   widen the footer 64 → 128 bytes (simpler shape, touches a constant the backward scanner depends
+   on). Both are breaking; only the blast radius differs.
+6. **Commit-signature payload coverage (§3.6).** I recommend including `walCommittedSeq` and
+   `footerOffset` on top of `{cert, pod, store, epoch, generation, tocHash}`. They are read from the
+   accepted footer on the case-(b) recovery path, so leaving them out repeats §1.6's second
+   instance — a field that looks covered and is not. Over-covering costs nothing; the only reason
+   not to is if a recovery path legitimately needs to rewrite one, which I have not established.
+   **Flagged rather than silently assumed.**
 
 ---
 
@@ -840,13 +1127,21 @@ defensible against the tests in §7, and the final paragraph is load-bearing —
 rest true.
 
 > A Wax store carries a signed identity in its file header. Before any table-of-contents byte, any
-> frame payload, any search-index byte is read, and before the file is modified in any way, a
-> pod-facing broker reads only the 8 KiB header region and verifies two signatures: a certificate
-> issued by the pod's provisioning authority, and a signature over that store's content root made
-> with the store's own writer key.
+> frame payload, or any search-index byte is read, and before the file is modified in any way, a
+> pod-facing broker reads only the 8 KiB header region and verifies a certificate issued by the
+> pod's provisioning authority together with a signature — covering **the whole header page** —
+> made by that store's own writer key.
 >
-> Because the signature covers the content root, a valid identity cannot be moved onto different
-> content without possession of that store's writer key. Copying a certificate is not sufficient.
+> The content the store then serves is separately authenticated. Wax records its committed state in
+> a footer that commits to every frame and every search index; that footer carries its own signature
+> by the same writer key. A broker accepts only the footer its signed header names, or a strictly
+> newer one that is itself validly signed — which is what lets a store that crashed mid-commit
+> recover its last transaction without weakening anything.
+>
+> **Because both signatures cover the content, a valid identity cannot be moved onto different
+> content, and different content cannot be appended to a valid identity, without possession of that
+> store's writer key.** Copying a certificate is not sufficient. Neither is appending to a genuine
+> store.
 >
 > A store that fails verification is closed without being read further and without being modified —
 > not truncated, not repaired, not flushed, not branded.
@@ -895,7 +1190,13 @@ Read at `cmux/phase2-store-identity` (`7faf8e6`), tree
 | 16 | `unrestricted` allows every tool | **verified** — `WaxMCPAccessPolicy.swift:63-70` |
 | 17 | `--direct-store` opens with no identity | **verified** — `BrokerForwardingCommands.swift:346-357`, `StoreOptions.swift:10-11` |
 | 18 | MCP never inspects `provenance` | **verified by absence** — grep of `WaxMCPTools.swift` |
-| 19 | Integrity chain is enforced on read | **verified** — `checksumMismatch` at `Wax.swift:2510, 2528, 2555, 2579, 2709, 2783, 2990, 2994, 3016, 3038` |
+| 19 | Integrity chain is enforced on read **from the FOOTER down** | **verified, re-audited site by site** — all ten `checksumMismatch` sites are genuine `guard … else { throw }` refusals: `Wax.swift:2510, 2528, 2555, 2579` (frames), `2709` (lex), `2783` (vec), `2990, 2994, 3016` (maintenance), `3038` (segments). Plus `WaxFooter.swift:69-83` / `FooterScanner.swift:48` (footer→TOC). |
+| 19b | ~~header→TOC binding "already implemented" at `Wax.swift:673`~~ | **REFUTED — this was the design's load-bearing error.** `:673` is a `-> Bool` scan predicate (`true` = look harder), `:714` overwrites `header.tocChecksum` from the footer, `:710` names the state `selectedHeaderWasStale`. A grep for `tocChecksum` returns exactly two open-path mentions — a predicate and an assignment. **No refusing comparison exists.** See §1.6. |
+| 19c | Append attack admits a foreign TOC under the first design | **verified by tracing the code path** (`:659` fastFooter → `:674-675` scan trigger on size mismatch → `FooterScanner.swift:29-48` finds attacker footer → `:650-657` newerFooter picks it → `:707` decodes attacker TOC). Not executed as a live exploit; the reasoning is step-by-step against the source and each step is cited. **Test obligation 4 makes it executable.** |
+| 19d | The crash window is deliberately tested | **verified** — `Tests/WaxCoreTests/CrashRecoveryTests.swift:104`, *"Simulate crash window where latest footer is durable but header pages still point to old footer"*; it restores old header pages and asserts the newer frame recovers. |
+| 19e | Header writes happen at three sites, one outside any commit | **verified** — `Wax.swift:534/538` (create), `:3115` `writeHeaderPage` (commit, alternating A/B), `:3103-3111` `persistReplaySnapshotOnSelectedHeaderPage` (**outside a commit, in place on the selected page**). |
+| 19f | Footer is 64 bytes and full | **verified** — `Constants.footerSize = 64`; `WaxFooter.swift:4-10` fields sum to it. A 64-byte signature does not fit; hence §3.5 Q5. |
+| 19g | Writer lease writes nothing to disk | **verified** — `Wax.swift:371-386` is in-process state only. |
 | 20 | Header page is 4096 B, ~208 B used | **verified** — `Constants.swift:24`, `WaxHeaderPage.swift:5-19` |
 | 20b | `headerChecksum` covers the whole 4096 B page, so bytes 208+ are already protected | **verified** — `WaxHeaderPage.swift:317-330` |
 | 21 | `specVersion` equality is enforced both ways | **verified** — `WaxHeaderPage.swift:107-109`, `:216-219` |
@@ -906,4 +1207,25 @@ Read at `cmux/phase2-store-identity` (`7faf8e6`), tree
 | 26 | No `store adopt` / migration command exists | **verified** — `StoreIdentityCommand.swift:15` |
 | 27 | Zero production stores; 23 `.wax` files, all in disposable labs | **measured** — `find ~/claude-projects/spikes -name '*.wax'`; no `~/.claude-mux/profiles` match for `waxmcp`/`wax-mcp`/`WAX_BROKER_DIR` |
 | 28 | Writer lease is in-process only | **verified** — `Wax.swift:371-386` |
-| 29 | Repair never touches the header region | **verified** — `Wax.swift:786-804` truncates only past the footer/pending-payload end |
+| 29 | Repair never touches the header region | **verified** — `Wax.swift:786-804` truncates only past the footer/pending-payload end, and `footerOffset ≥ walOffset + walSize ≥ headerRegionSize`, so `requiredEnd` can never fall inside the 8 KiB header region |
+
+### Citation re-audit (after §1.6)
+
+The review found the defect by checking a citation, not the reasoning. So every remaining
+existing-behaviour claim was re-checked individually rather than in bulk:
+
+| Claim | Outcome |
+|---|---|
+| Ten `checksumMismatch` sites are refusals | **Held** — each opened and confirmed `guard … else { throw }`, not a predicate (row 19) |
+| `hashMatches` really verifies the TOC | **Held** — `WaxFooter.swift:69-83`; `FooterScanner.swift:48` rejects failing candidates |
+| Header→TOC binding at `Wax.swift:673` | **REFUTED** (row 19b) — the one that mattered |
+| Repair never touches the header region | **Held**, and strengthened with the offset arithmetic (row 29) |
+| `specVersion` equality enforced both ways | **Held** — `WaxHeaderPage.swift:107-109`, `:216-219` |
+| `headerChecksum` covers the whole page | **Held** — `WaxHeaderPage.swift:317-330` — but the *inference drawn from it* was wrong: it is unkeyed, so it is damage detection, never forgery protection (§3.2) |
+| Socket name includes the identity config | **Held** — `AgentBrokerProtocol.swift:456-461` (row 22) |
+| `merkleRoot` never computed | **Held** — grep of `Sources/` + `Tests/` (row 13) |
+| MCP never inspects `provenance` | **Held** — grep of `WaxMCPTools.swift` (row 18) |
+| No `store adopt`/migration command exists | **Held** — `StoreIdentityCommand.swift:15` (row 26) |
+
+One refuted out of ten. The refuted one was the only one the property depended on, which is the
+argument for auditing citations by importance rather than by count.
