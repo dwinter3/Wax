@@ -19,13 +19,24 @@ silently, because how each was found matters more than the fix.**
    **race**: the copy is created on 5 of 5 rejected opens and read back in the clear, but survives
    0 of 5 clean exits. §1.1 has the measurement and controls. Proposal unchanged; justification
    sharpened.
-2. **§3 was structurally wrong and did not close Finding 2.** It signed the file *header*, citing
-   `Wax.swift:673` as an already-implemented content binding. **That citation does not say what it
-   was said to say** — the header is advisory, the footer is authoritative, and the attack survived
-   the redesign verbatim with no key required. Found by a reviewer **checking the citation rather
-   than the argument**. §1.6 documents the defect and the attack; §3.1, §3.2, §3.4, §3.5 and the
-   new §3.6 are the corrected design. Every other "already implemented" claim in this document has
-   since been re-audited line by line — results in the appendix.
+2. **§3 signed the header, which is not what the reader trusts.** It cited `Wax.swift:673` as an
+   already-implemented content binding; that citation does not say what it was said to say. The
+   append-a-footer attack survived the redesign verbatim, with no key. Found by a reviewer
+   **checking the citation rather than the argument**. §1.6 has the defect; the signature moved to
+   the footer.
+3. **§3 then still admitted attacker content through the write-ahead log** — the region *between*
+   the two things it signed. One appended record, no header or footer byte touched, and the file
+   does not even change size. §1.7 has it, and the project's own test asserts the sequence works.
+
+**Rounds 2 and 3 were the same defect, and the fix for round 3 is not a third signature.** Both were
+a signed *start* with an attacker-controlled *stop*. §2's **P6** names that class, and **§3.7 is a
+region-by-region map of the whole file with a verdict for each** — so "is there another one?" is
+answered by enumeration rather than by the next review. §3.8 closes the log.
+
+Every "already implemented" claim in this document was re-audited line by line after round 2, and
+this round added a second audit pass for a different failure shape: **sentences that are true of one
+component and invite the reader to assume coverage of its neighbour.** Two were found and removed;
+both are recorded in place rather than quietly deleted.
 
 ---
 
@@ -340,6 +351,55 @@ on `:673` was sound; the line did not support it. Accordingly I re-audited every
 rather than in bulk — results in the appendix, including the ten checksum sites, which do hold.
 A citation is an assertion about someone else's code, and it decays the same way a summary does.
 
+### 1.7 The write-ahead log is authenticated by nothing
+
+**Found in review of the *corrected* design.** Rounds two and three are the same defect at two
+sites, and §2's P6 now names the class rather than the instances.
+
+An attacker with the access this design already assumes appends **one record** to a cleanly closed,
+genuinely signed store. No header byte changes. No footer byte changes. **The file does not even
+change size**, because the WAL ring is preallocated between the header and data regions
+(`Wax.swift:503-513` writes the TOC at `walOffset + walSize`, so the ring is a sparse hole inside
+the file from creation — this is the same sparse region the epic measured as 256 MiB logical
+against ~16 MB allocated).
+
+Both signatures verify. The fast footer path matches the signed generation and checksum exactly,
+and `fileSize == expectedEnd` still holds because the size did not move. The record is then replayed
+as a **pending mutation** and applied to what the reader sees.
+
+**The project's own test performs exactly that sequence and asserts it works.**
+`Tests/WaxCoreTests/CrashRecoveryTests.swift:218` — *"Simulate crash window by appending WAL after
+the persisted cursor without updating header/footer"* — appends a `deleteFrame(frameId: 0)` record
+to a closed store and asserts on reopen that `meta.status == .deleted`.
+
+#### Why the signed cursors do not help
+
+The scan takes `checkpointPos` and `committedSeq` and returns `writePos` as an **output**
+(`WALRingReader.swift:78-95`, `WALScanState`). The signed `walWritePos` is never passed in.
+
+> **The cursors say where the scan starts. Nothing says where it stops except the bytes an attacker
+> writes.**
+
+The loop terminates on a sentinel, `sequence == 0`, a non-increasing sequence, a decode failure, or
+a checksum mismatch (`:96-155`). Every one of those is a property of attacker-supplied bytes. And
+the integrity check is self-referential: `let computed = SHA256Checksum.digest(payload); if computed
+!= header.checksum { break }` — the checksum is carried **inside the record it validates**
+(`:152-156`). An attacker computes it in one line.
+
+Records with `sequence > committedSeq` become pending mutations, and `committedSeq` is readable from
+the signed header.
+
+#### It reaches further than the ring
+
+`validatePendingPayloadChecksums` (`Wax.swift:2560-2582`) reads a pending frame's payload from
+`put.payloadOffset` for `put.payloadLength` and compares it to `put.storedChecksum` — **all three
+fields come from the attacker's WAL record.** So an attacker-authored WAL record can name a payload
+*anywhere in the file*, including bytes appended past the footer, validated against a checksum the
+attacker also supplied. The unsigned WAL region is therefore a capability to read and admit
+attacker bytes from regions that would otherwise never be consulted.
+
+That is why the answer below is a region map and a property, not a third signature.
+
 ---
 
 ## 2. The property to be established
@@ -359,9 +419,26 @@ Stated so that each clause is separately testable:
   value, or omitted argument by which a pod-facing broker serves an unverified store.
 - **P5 — Authenticate the transport.** A connection to the broker is authenticated, and its limits
   are stated rather than implied.
+- **P6 — Closure: a signed start with an unsigned bound is unsigned.** Every byte the reader's
+  output depends on is reachable from one signed root by a chain of *authenticated* references, and
+  every offset, length, count and **terminator** the reader consults is itself an authenticated
+  input. A region is authenticated only when the signed root determines where reading **stops**, not
+  merely where it begins.
 
 P1 and P2 are what Finding 1 breaks. P3 is Finding 2. P4 is Finding 3. P5 is the requirement the
-review added.
+first review added. **P6 is the requirement the second and third reviews forced, and it is the one
+that stops this document being a list of patches.**
+
+**P6 exists because rounds two and three were one defect, not two.** Both had the identical shape:
+
+| Round | Signed start | Unsigned bound | Result |
+|---|---|---|---|
+| 2 (§1.6) | `header.footerOffset` — where to look for the footer | "highest generation found by scanning backwards from EOF" | attacker's footer wins |
+| 3 (§1.7) | `walCheckpointPos` / `walCommittedSeq` — where to start replay | "until the bytes stop looking like valid records" | attacker's mutations replay |
+
+Signing the next region each time would have found a third. §3.7 discharges P6 by enumerating
+**every** region of the file with a verdict for each, so that "is there another one?" is answered by
+construction rather than by the next review.
 
 **P3's second clause is new, and it is why §3 was rewritten.** The first version of this design
 satisfied only the first clause: it stopped a certificate being moved onto a foreign store, and did
@@ -451,10 +528,17 @@ Ed25519_sign( "wax-store-header-v1\0" ‖ page[0..4096]
               and  page[256..320]  (header_signature) := 0 )
 ```
 
-Nothing in the page stays malleable. `formatVersion`, `footerOffset`, `walOffset`, `walSize`, the
-WAL cursors, `fileGeneration`, `tocChecksum`, `headerPageGeneration`, the seven-field replay
+Nothing **in the page** stays malleable. `formatVersion`, `footerOffset`, `walOffset`, `walSize`,
+the WAL cursors, `fileGeneration`, `tocChecksum`, `headerPageGeneration`, the seven-field replay
 snapshot, the certificate, and every reserved byte are all inputs. A reserved byte that is zero
 today is signed as zero, so a future field cannot be smuggled into an old signature.
+
+> **Read that scope literally, and do not extend it.** The first version of this paragraph said
+> "nothing in the page stays malleable" and listed `walOffset`, `walSize` and the WAL cursors among
+> the inputs. Both halves are true. Together they invite the inference that **the write-ahead log is
+> thereby pinned. It is not** — §1.7 is the attack that follows from believing it. Signing a pointer
+> authenticates the pointer, never the region it points at. Every field above is a value in a 4 KiB
+> page; not one of them constrains a byte outside it.
 
 Three consequences an implementer needs, all load-bearing:
 
@@ -537,7 +621,7 @@ Ordered open sequence. Steps 1–5 touch only the first 8192 bytes and are all r
    the expected pod, `store_id` matches the certificate, `not_before ≤ now ≤ not_after`,
    `epoch ≥ minimumEpoch`.
 5. Verify `header_signature` with the certificate's `store_writer_public_key` over the §3.2 payload.
-   Check `file_generation` against the rollback pin (§3.7).
+   Check `file_generation` against the rollback pin (§3.9).
 6. **Only now** re-open read-write (or upgrade the descriptor), take the `flock`, and select a
    footer — **under Remedy 2 below, which is the step the first draft got wrong.**
 7. Decode the TOC from the accepted footer and verify it (`hashMatches`, already enforced —
@@ -585,13 +669,15 @@ than merely different:
 `try?`-swallowed close of a half-built orchestrator, because no orchestrator exists yet. This is a
 rule, not an implementation note, and §6 makes it a test.
 
-### 3.5 Writing — two signatures per commit
+### 3.5 Writing — signing at every durability boundary
 
 > **Revised after review.** The first draft signed only the header. Remedy 2 needs the footer to be
 > independently authenticated, because the footer is what the reader trusts and what a crashed store
 > is left holding.
 
-Each commit produces **two** signatures by the same store writer key:
+Each commit produces signatures by the same store writer key. This section covers two of them; the
+third — the WAL marker — is §3.8, added in round 3. **Three per commit in total** under the default
+fsync policy.
 
 **The commit signature**, over the root the reader actually uses:
 
@@ -623,7 +709,7 @@ root, and after this revision it is not load-bearing for content binding on its 
 2. Compute `tocHash`; **sign the commit record**; write record + footer; `fsync`.
 3. **Sign the header page**; write it (alternating A/B); `fsync`.
 
-**Cost.** Two Ed25519 signs per commit. Signing is on the order of tens of microseconds against a
+**Cost.** Three Ed25519 signs per commit once §3.8's WAL marker is included. Signing is on the order of tens of microseconds against a
 commit that already performs two `fsync`s, so I expect this to be unmeasurable — **but that is an
 inference and §7 test 7 requires it measured or withdrawn.** Note the frequency is higher than
 "per commit" alone: `persistReplaySnapshotOnSelectedHeaderPage` (`Wax.swift:3103-3111`) writes a
@@ -674,14 +760,13 @@ resolution is better than the alternatives below rather than merely different.
 
 - **The write path changes.** This is not a read-side fix; every commit now signs twice, and the
   format grows a record. That is the real price, and it is why this is P2 work and not a patch.
-- **`walCommittedSeq` and `footerOffset` in case (b) come from the signed footer**, not the stale
-  header. They must be taken from the accepted footer and the commit-signature payload must be
-  understood to *not* cover them — the footer's own 64 bytes are covered by adjacency to the signed
-  record plus `tocHash`, but an implementer should treat `walCommittedSeq` as attacker-influenceable
-  in case (b) unless it is added to the commit payload. **Recommendation: add `walCommittedSeq` and
-  `footerOffset` to the commit signing payload.** Flagged rather than silently assumed — it is the
-  same "which fields are actually covered" mistake as §1.6's second instance, and I would rather
-  over-cover.
+- **`walCommittedSeq` and `footerOffset` in case (b) come from the accepted footer**, not the stale
+  header — so both must be inside the commit-signature payload. The first draft argued they were
+  "covered by adjacency to the signed record plus `tocHash`". **Adjacency is not coverage**, and
+  that sentence was the same species as the two this document has already had to remove. There is
+  no argument for leaving them out and a clear one for putting them in: **add `walCommittedSeq` and
+  `footerOffset` to the commit signing payload.** Promoted from a flagged question to part of the
+  design.
 - **A store crashed *mid-footer-write*** has a partial/invalid footer, which today is skipped by the
   scanner and the previous footer wins. That is unchanged and still correct.
 
@@ -702,7 +787,108 @@ relaxation of Remedy 2 and must never be reachable automatically, from a broker,
 configuration flag. **If a future change makes recovery automatic, the hole is back under a nicer
 name** — that sentence belongs in the code comment above the function.
 
-### 3.7 Rollback
+### 3.7 The region map — discharging P6
+
+The instruction that produced this section was *"check whether this is the last unsigned region or
+merely the next one."* Answering it needs an enumeration, not another signature. Every region of a
+`.wax` file, in file order, with a verdict — **including the regions already covered**, because a
+map with the settled parts missing is not a map.
+
+Layout is fixed by `Constants` and `Wax.create` (`Wax.swift:503-513`): header region at `0`, WAL
+ring at `walOffset = 8192`, data from `walOffset + walSize`, then TOC, then footer.
+
+| # | Region | Extent | Reader depends on it? | Bounded by | Verdict |
+|---|---|---|---|---|---|
+| R1 | Header pages A/B | `[0, 8192)` | Yes — admission, and every pointer below | Fixed size, fixed offsets. Whole page signed (§3.2) | **Authenticated** |
+| R2 | **WAL ring** | `[8192, 8192+walSize)` | Yes — pending mutations alter what is served | Start = signed cursor. **Stop = attacker bytes** | **UNAUTHENTICATED — §1.7. Fixed by §3.8** |
+| R3 | Frame payloads | data region | Yes | Per-frame `checksum`/`storedChecksum` in the TOC; verified (`Wax.swift:2510-3038`) | **Authenticated** via R5 |
+| R4 | Lexical + vector index blobs, time index, segments | data region | Yes — the FTS blob *is* what search reads | Manifest checksums in the TOC; verified (`:2709`, `:2783`, `:3038`) | **Authenticated** via R5 |
+| R5 | TOC | `[footerOffset-tocLen, footerOffset)` | Yes — names every offset in R3/R4 | `footer.tocHash`, verified by `hashMatches` (`WaxFooter.swift:69-83`) | **Authenticated** via R6 |
+| R6 | Commit record + footer | `[footerOffset, footerOffset+64)` | Yes — the root the reader trusts | Signed at commit; selection constrained to signed values (§3.4 Remedy 2, §3.5) | **Authenticated** |
+| R7 | Trailing bytes past the footer | `(footerOffset+64, EOF)` | **Only via R2** — a pending `putFrame` may name a `payloadOffset` there (`Wax.swift:2560-2582`) | Nothing today | **Reachable only through R2; closed when R2 closes.** Repair truncates it, but only *after* admission |
+| R8 | Sparse holes inside the WAL ring | within R2 | No | — | Not read; a hole reads as zeros and fails record decode |
+| R9 | Bytes between the last frame and the TOC | data region | No — nothing points at them | — | **Not reachable.** Unreferenced by R5, so they cannot enter output |
+
+**Non-file inputs the reader also trusts**, listed because a region map that stops at the file
+boundary is the same error one level up:
+
+| # | Input | Verdict |
+|---|---|---|
+| N1 | Issuer public key file | Trust anchor by definition. Its integrity is the deployment's problem, not the format's (§4.1) |
+| N2 | Store certificate | Embedded in R1 and signed with it |
+| N3 | Generation pin file | **Advisory detector, not a boundary** — an attacker who can delete it resets it (§3.9) |
+| N4 | Broker socket | §4.5 — and its honest limit is that one UID reaches all of it |
+
+#### The verdict
+
+**R2 is the only unauthenticated region that the reader's output depends on, and R7 is reachable
+only through R2.** After §3.8 the file has no unauthenticated region that can influence what a
+reader sees.
+
+Two things keep that from being a claim on my word:
+
+1. **It is falsifiable and cheap to falsify.** The map is derived from the layout constants and from
+   who points at whom. A region I have missed would show up as a read whose offset comes from
+   somewhere not in this table.
+2. **P6 makes it checkable mechanically.** Every read on the open path must take its offset, length
+   and terminator from an authenticated input. That is a property a reviewer — or a lint — can
+   evaluate per call site, instead of asking "can you think of another region?" Test obligation 13
+   makes it a standing check rather than a one-off.
+
+I am stating this as **complete to the limits of the enumeration above**, not as proven. The
+enumeration is the argument; if it is wrong it will be wrong by omitting a row, and that is a much
+easier thing for a reviewer to attack than a prose assurance.
+
+### 3.8 Authenticating the write-ahead log
+
+The same shape that was accepted for the footer, for the same reason: **sign at write time, so that
+recovery needs no key and an attacker's addition carries no signature.**
+
+**The mechanism.** Records are covered by a **signed WAL marker** written at each durability
+boundary. The marker covers `{cert_digest, pod_id, store_id, epoch, file_generation,
+first_sequence, last_sequence, chain_digest}`, where `chain_digest` is a rolling digest over the
+records it covers, itself chained to the previous marker so markers cannot be reordered or
+transplanted. `pod_id`/`store_id`/`file_generation` are in the payload for the same reason they are
+in the commit signature: without them a genuine marker from another store, or another generation of
+this one, could be lifted across.
+
+**The replay rule.** Replay proceeds through records covered by a valid marker chain rooted at the
+signed header's cursor, and **stops at the last valid marker**. Records after it are discarded.
+That single rule is what discharges P6 for R2: the *stop* is now determined by a signed value
+rather than by the bytes being read.
+
+#### What happens to a store that crashed mid-write
+
+Required by the same standard §3.6 was held to, because this is where the tempting relaxation lives.
+
+| Case | Disposition |
+|---|---|
+| Crash after a signed marker | Everything up to that marker replays. Ordinary recovery, no operator action, no key. |
+| Crash *between* a marker and the next | Records after the last marker are discarded — **which is exactly what the existing durability contract already permits.** The default `walFsyncPolicy` is `.onCommit` (`WaxOptions.swift:28`), so records not yet made durable are not guaranteed to survive a crash today either. This loses nothing that was previously promised. |
+| Crash mid-record | Unchanged from today: the record fails to decode and the scan stops there. |
+| Attacker appends records | No marker covers them → discarded. Their `payloadOffset` never gets dereferenced, which is what also closes R7. |
+| Attacker appends records **and** a marker | Requires the store writer key. |
+| Attacker *removes* trailing WAL records | **Not defended, and not defensible from inside the file.** It is indistinguishable from a crash that happened earlier. The cost to the attacker is that they can subtract but not add — they can roll a store back toward an older committed state, never inject content. The generation pin (§3.9) detects rollback at footer granularity; it does **not** detect it at sub-footer granularity. Stated because the previous rounds were lost to sentences that sounded like coverage. |
+
+**Why the marker boundary is the durability boundary and not something new.** Choosing any other
+boundary would either force a signature per record — real cost, no extra property — or invent a
+notion of "durable" that differs from the one the fsync policy already provides. Aligning the
+authentication boundary with the durability boundary means the set of records that can be lost to a
+crash is unchanged by this design. That is the property worth having.
+
+**Cost, honestly.** One signature per durability boundary, not per record, and not per mutation.
+Under `.onCommit` that is the same frequency as the commit signature — so the realistic total is
+**three signatures per commit** (header, commit record, WAL marker), against two `fsync`s. Still
+expected to be unmeasurable, still an inference, and test obligation 11 covers it.
+
+**One thing I could not establish.** Whether pending mutations replayed past the last footer are
+load-bearing for durability in production, or an artifact exercised mainly by tests. `.onCommit`
+suggests they may not be, but `CrashRecoveryTests.swift:218` asserts the behaviour and I did not
+trace every production path that could depend on it. **The design deliberately does not assume
+either way** — the marker rule preserves the behaviour whichever it is, which is why it is written
+as a rule about durability boundaries rather than as "pending records do not matter."
+
+### 3.9 Rollback
 
 The signature makes forgery hard and says nothing about freshness. An attacker holding an **older,
 genuinely signed** copy of the same store can present it, and every check in §3.4 passes.
@@ -721,7 +907,7 @@ rather than buried:
 
 This is deliberately the weakest part of the design and is called out as such.
 
-### 3.8 Confidentiality — explicitly out
+### 3.10 Confidentiality — explicitly out
 
 This design authenticates. It does not encrypt. Anything that can read the file can read its bytes
 without going through a broker, exactly as `Docs/Fork/STORE_IDENTITY.md` "Boundary" already admits.
@@ -859,7 +1045,7 @@ Behaviour:
 4. Writes the identity block and signature into **both** header pages, bumps `specMinor` to 1, and
    drops the legacy `wax_store_identity` system frame if present.
 5. Prints a receipt: store id, pod id, certificate digest, epoch, `file_generation` at adoption,
-   and the file's SHA-256 before and after. The generation goes in the receipt so §3.7's pin has a
+   and the file's SHA-256 before and after. The generation goes in the receipt so §3.9's pin has a
    trustworthy origin.
 
 Reverse direction: none. There is no un-adopt. Rollback is restoring the pre-adoption copy, which
@@ -1007,23 +1193,27 @@ promoted from "optional" to expected here, because the §1.1 measurement shows i
 reduction, never as the property. Defensible: strictly better than `main`, and it claims nothing
 new.
 
-**P2 — Format v1.1 and the open path.**
-The header block, the certificate, the signature, the eight-step admission sequence, the
-no-write-before-admission rule, `store create`, `store adopt`. Behind this phase, `.unauthenticated`
-is the only way to open a v1.0 store and it is confined to `wax-cli` and tests.
-Defensible only when complete; a half-landed format is not a state to stop in, which is why it is
-one phase and not three.
+**P2 — Format v1.1, the open path, and every signed region together.**
+The header block, the certificate, the whole-page signature, the signed commit record, **the signed
+WAL markers**, the admission sequence, the constrained footer selection, the no-write-before-
+admission rule, `store create`, `store adopt`. Behind this phase, `.unauthenticated` is the only way
+to open a v1.0 store and it is confined to `wax-cli` and tests.
+
+**All of it is one phase, and the region map is why.** Signing the header without the footer left a
+hole (§1.6); signing both without the log left another (§1.7). A partially-signed file is not a
+weaker version of the property — it is the absence of it, in a shape that reads like presence. There
+is no defensible stopping point between "v1.0" and "every row of §3.7 authenticated".
 
 **P3 — Make it mandatory.**
 Non-optional admission at every entry point (§4.1), `--direct-store` gated (§4.2), provenance
-enforced by the MCP layer (§4.3), the rollback pin (§3.7). Defensible: v1.1 exists, so requiring it
+enforced by the MCP layer (§4.3), the rollback pin (§3.9). Defensible: v1.1 exists, so requiring it
 is now possible without breaking every path at once.
 
 **P4 — Transport.**
 Peer-credential check, connection token, socket keyed on digests (§4.4), and the recorded decision
 from §4.5's A/B/C.
 
-**P5 — Confidentiality.** A separate decision with its own justification (§3.8). Not part of this
+**P5 — Confidentiality.** A separate decision with its own justification (§3.10). Not part of this
 property and not part of the claim.
 
 ### Proof obligations
@@ -1082,13 +1272,38 @@ red first:
     `persistReplaySnapshotOnSelectedHeaderPage` (`Wax.swift:3103-3111`), which writes outside a
     commit. Enumerate the sites in the test rather than exercising one and assuming; the
     replay-snapshot site is the one an implementation will miss.
-11. **Commit cost.** Measure the signing overhead per commit against the existing `fsync`s. §3.5
-    asserts two Ed25519 signs are unmeasurable at that scale; that is an inference and must be
+11. **Commit cost.** Measure the signing overhead per commit against the existing `fsync`s. §3.5/§3.8
+    assert three Ed25519 signs are unmeasurable at that scale; that is an inference and must be
     measured or withdrawn.
 12. **Citation audit as a standing obligation.** Every "already implemented / already enforced"
     claim in this document was re-checked line by line after §1.6. Any future revision that adds
     such a claim re-runs that audit. The failure mode is not bad reasoning — it is sound reasoning
     on a citation that decayed or never said what it was said to say.
+13. **WAL APPEND — the test that would have caught §1.7.** Take a cleanly closed, genuinely signed
+    store. Append **one** WAL record (a `deleteFrame` is the cheapest) at the persisted cursor, with
+    a correct self-checksum and a sequence above `walCommittedSeq`. Touch no header or footer byte.
+    Assert refusal-or-ignore, and assert specifically that **the frame is still live**. Three
+    properties, learned across three rounds:
+    - It must **fail against the round-2 design** — which admits it, because both signatures verify.
+    - It must assert on **the state served**, not on an error being raised; ignoring the record
+      silently is a pass, admitting it with a warning is not.
+    - Assert **the file size is unchanged** by the append, so the test proves the size check is not
+      what saved it. `CrashRecoveryTests.swift:218` is the same sequence asserting the opposite
+      outcome; it becomes a *signed*-marker test rather than being deleted.
+14. **WAL crash-boundary recovery must stay green.** Records covered by a valid marker replay after
+    a simulated crash; records after the last marker are discarded. Assert **both halves** — a rule
+    that discarded everything would pass the first half alone.
+15. **Cross-store and cross-generation marker lift.** Take a genuine signed WAL marker from store X,
+    or from an earlier generation of store Y, and replay it against Y. Assert refusal. This is what
+    puts `store_id`, `pod_id` and `file_generation` in the marker payload.
+16. **P6 as a per-call-site check, not a one-off.** For every read on the open path, assert that its
+    offset, length and **terminator** derive from an authenticated input. This is the obligation
+    that generalises §1.6 and §1.7 instead of testing them individually, and it is the one that
+    would catch a fourth instance before a reviewer does. A lint over the open path is the cheap
+    form; §3.7's region map is the manual form.
+17. **Region-map completeness.** When any read is added to the open path, it must map to a row in
+    §3.7 or add one. A read whose offset comes from outside that table is the defect this design
+    exists to prevent.
 
 ---
 
@@ -1111,6 +1326,11 @@ red first:
    (recommended — leaves `Constants.footerSize` and the scanner's stride arithmetic untouched), or
    widen the footer 64 → 128 bytes (simpler shape, touches a constant the backward scanner depends
    on). Both are breaking; only the blast radius differs.
+7. **WAL marker granularity (§3.8).** The design aligns markers with the durability boundary, which
+   under `.onCommit` means one marker per commit. If a future fsync policy makes individual records
+   durable, the marker frequency has to follow it or the authentication boundary drifts away from
+   the durability boundary — which is the assumption the whole §3.8 argument rests on. Worth a
+   decision now rather than a surprise later.
 6. **Commit-signature payload coverage (§3.6).** I recommend including `walCommittedSeq` and
    `footerOffset` on top of `{cert, pod, store, epoch, generation, tocHash}`. They are read from the
    accepted footer on the case-(b) recovery path, so leaving them out repeats §1.6's second
@@ -1136,12 +1356,20 @@ rest true.
 > a footer that commits to every frame and every search index; that footer carries its own signature
 > by the same writer key. A broker accepts only the footer its signed header names, or a strictly
 > newer one that is itself validly signed — which is what lets a store that crashed mid-commit
-> recover its last transaction without weakening anything.
+> recover its last transaction without weakening anything. Uncommitted work in the write-ahead log
+> is authenticated the same way, at each durability boundary, so replaying a crashed store's pending
+> work cannot replay anyone else's.
 >
-> **Because both signatures cover the content, a valid identity cannot be moved onto different
-> content, and different content cannot be appended to a valid identity, without possession of that
-> store's writer key.** Copying a certificate is not sufficient. Neither is appending to a genuine
-> store.
+> **Every region of the file that can affect what a reader sees is covered by one of those
+> signatures, and the reader stops where a signature says it stops rather than where the data
+> does.** So a valid identity cannot be moved onto different content, different content cannot be
+> appended to a valid identity, and no unsigned bytes anywhere in the file can change what is
+> served — without possession of that store's writer key. Copying a certificate is not sufficient.
+> Neither is appending to a genuine store.
+>
+> The one thing an attacker with write access to the file can still do is **remove** recent
+> uncommitted work, which is indistinguishable from an earlier crash. They cannot add or alter
+> content.
 >
 > A store that fails verification is closed without being read further and without being modified —
 > not truncated, not repaired, not flushed, not branded.
@@ -1207,6 +1435,13 @@ Read at `cmux/phase2-store-identity` (`7faf8e6`), tree
 | 26 | No `store adopt` / migration command exists | **verified** — `StoreIdentityCommand.swift:15` |
 | 27 | Zero production stores; 23 `.wax` files, all in disposable labs | **measured** — `find ~/claude-projects/spikes -name '*.wax'`; no `~/.claude-mux/profiles` match for `waxmcp`/`wax-mcp`/`WAX_BROKER_DIR` |
 | 28 | Writer lease is in-process only | **verified** — `Wax.swift:371-386` |
+| 30 | WAL ring is preallocated between header and data; an append changes no file size | **verified** — `Wax.swift:503-513` writes the TOC at `walOffset + walSize`, so the ring is inside the file from creation (sparse; the epic measured 256 MiB logical vs ~16 MB allocated) |
+| 31 | WAL replay is not bounded by the signed write position | **verified** — `WALRingReader.swift:78-95`: the scan takes `checkpointPos` + `committedSeq`; `writePos` is an **output** in `WALScanState`, never an input |
+| 32 | WAL record integrity is self-referential | **verified** — `WALRingReader.swift:152-156`: `SHA256Checksum.digest(payload)` compared to `header.checksum`, carried **inside the same record** |
+| 33 | The project asserts the append sequence works | **verified** — `CrashRecoveryTests.swift:218-252`, *"Simulate crash window by appending WAL after the persisted cursor without updating header/footer"*, appends `deleteFrame(frameId: 0)` and asserts `meta.status == .deleted` on reopen |
+| 34 | A pending WAL record can name a payload anywhere in the file | **verified** — `Wax.swift:2560-2582`: `payloadOffset`, `payloadLength` and `storedChecksum` all come from the WAL record; this is how R2 reaches R7 |
+| 35 | Default fsync policy is `.onCommit` | **verified** — `WaxOptions.swift:28`; the basis for aligning the marker boundary with the durability boundary (§3.8) |
+| 36 | Whether replayed pending mutations are load-bearing in production | **COULD NOT ESTABLISH** — `.onCommit` suggests they may not be, but `CrashRecoveryTests.swift:218` asserts the behaviour and I did not trace every production path. §3.8 is written to be correct either way |
 | 29 | Repair never touches the header region | **verified** — `Wax.swift:786-804` truncates only past the footer/pending-payload end, and `footerOffset ≥ walOffset + walSize ≥ headerRegionSize`, so `requiredEnd` can never fall inside the 8 KiB header region |
 
 ### Citation re-audit (after §1.6)
@@ -1229,3 +1464,20 @@ existing-behaviour claim was re-checked individually rather than in bulk:
 
 One refuted out of ten. The refuted one was the only one the property depended on, which is the
 argument for auditing citations by importance rather than by count.
+
+### Second audit pass: sentences that imply coverage of a neighbour
+
+Round 3 surfaced a *different* failure shape from a bad citation — a statement true of one component
+that a reader converts into a guarantee about the component next to it. Three instances have now
+been found in this document's own text, which suggests the shape is easy to write and hard to
+notice:
+
+| Sentence | Why it misleads | Disposition |
+|---|---|---|
+| "already covered by the existing header checksum" (round 2) | True; the checksum is **unkeyed**, so it covers damage and never forgery | Removed, with the reason stated in §3.2 |
+| "nothing in the page stays malleable", listing `walOffset`/`walSize`/the cursors (round 3) | True of the page; invites the inference that **the WAL is pinned**. Signing a pointer never authenticates its target | Scoped explicitly, with the wrong inference named in §3.2 |
+| "the footer's own 64 bytes are covered by adjacency to the signed record" (round 3, found by my own pass) | **Adjacency is not coverage.** It was doing the work of an argument without being one | Removed; the fields are now simply added to the signed payload (§3.5) |
+
+**The test for this shape:** does the sentence describe a component, while the reader's next
+question is about its neighbour? If so, either extend the coverage or name the neighbour as
+uncovered. Never leave the reader to infer which one you meant.
