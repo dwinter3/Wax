@@ -298,6 +298,20 @@ The signing payload is a canonical, length-prefixed encoding of exactly:
 them. `headerPageGeneration` is deliberately **excluded** so that an A/B page flip does not
 invalidate a signature that has not otherwise changed — but see §7 Q3, this needs a second opinion.
 
+**Two properties of that placement, both verified against `WaxHeaderPage.swift:317-330`.**
+
+First, `computeHeaderChecksum` hashes the **entire** 4096-byte page (with only the 32 checksum bytes
+zeroed), so the identity block at 208+ is already covered by the existing header checksum the moment
+it is written. A block corrupted in transit is caught by the cheap existing check before any
+signature verification runs — the failure modes stay distinguishable (`checksumMismatch` = damage,
+signature failure = a claim that does not belong).
+
+Second, and this is the part an implementer can get backwards: the signing payload does **not**
+include `headerChecksum`, and `headerChecksum` **does** cover the signature. So the order is fixed
+and one-directional — fill every field, sign, write the signature into the page, then compute the
+header checksum over the finished page. On read it is the mirror: verify the header checksum first,
+then the certificate, then the signature. There is no circularity, but only in that order.
+
 ### 3.3 Two keys, two jobs
 
 The reason today's design has no secret to steal is that it has no secret at all. Introducing one is
@@ -790,6 +804,7 @@ Read at `cmux/phase2-store-identity` (`7faf8e6`), tree
 | 18 | MCP never inspects `provenance` | **verified by absence** — grep of `WaxMCPTools.swift` |
 | 19 | Integrity chain is enforced on read | **verified** — `checksumMismatch` at `Wax.swift:2510, 2528, 2555, 2579, 2709, 2783, 2990, 2994, 3016, 3038` |
 | 20 | Header page is 4096 B, ~208 B used | **verified** — `Constants.swift:24`, `WaxHeaderPage.swift:5-19` |
+| 20b | `headerChecksum` covers the whole 4096 B page, so bytes 208+ are already protected | **verified** — `WaxHeaderPage.swift:317-330` |
 | 21 | `specVersion` equality is enforced both ways | **verified** — `WaxHeaderPage.swift:107-109`, `:216-219` |
 | 22 | Socket name already includes identity config | **verified** — `AgentBrokerProtocol.swift:456-461`. *Refutes my own hypothesis that a bound server could attach to an unbound daemon.* |
 | 23 | Socket name uses file **paths**, not digests | **verified** — same lines |
