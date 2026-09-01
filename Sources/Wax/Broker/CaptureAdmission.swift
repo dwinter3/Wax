@@ -45,7 +45,7 @@ package enum CaptureAdmission {
         // The two rules below are the ones that actually caught all four.
 
         if firstMatch(
-            #"(?i)(I need permission to|I cannot access|I do not have access|I don't have access|I'm not able to|I am not able to|requires explicit authorization|I do not have the ability)"#,
+            #"(?i)(I need permission to|I cannot access|I do not have access|I don't have access|I'm not able to|I am not able to|requires explicit authorization|I do not have the ability|I don't have (that|a source|a verified source)|I do not have (that|a source|a verified source)|I have no record of|no source confirming|I can't confirm|I cannot confirm)"#,
             in: content
         ) != nil {
             return CaptureAdmissionDecision(verdict: .quarantine, reason: "agent_capability_refusal")

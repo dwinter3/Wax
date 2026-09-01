@@ -107,6 +107,23 @@ package struct FastRAGConfig: Sendable, Equatable {
 
     /// Penalty for distractor-like snippets during answer-focused ranking.
     package var answerDistractorPenalty: Float = 0.30
+
+    /// Weight for the ordinal-recency term in answer-focused ranking: within the
+    /// rerank window the newest candidate gains up to this much, the oldest none,
+    /// by creation-time ORDER rather than age, so it separates contenders at
+    /// minute scale and month scale alike. Bounded well below the term-overlap
+    /// weights (0.80/0.40), so a fresh-but-irrelevant note cannot displace a
+    /// relevant older one; among genuine contenders the newest value wins.
+    /// 0 disables. Env override: WAX_ANSWER_RECENCY_WEIGHT.
+    ///
+    /// Rationale (measured, 2026-09-01): a superseding note ("changing from 500
+    /// to 120") lost to the note it superseded — raw search ranked it first, the
+    /// answer reranker then inverted ties oldest-first and its precision term
+    /// favours terse settled statements over longer update-shaped ones. The
+    /// earlier "recency promotes junk" objection was measured on an ungated
+    /// corpus; with capture admission in place, quarantined content never enters
+    /// the index, so it cannot be promoted.
+    package var answerRecencyWeight: Float = 0.12
     
     // MARK: - Tier Selection
     

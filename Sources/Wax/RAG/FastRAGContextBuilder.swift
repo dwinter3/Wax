@@ -56,8 +56,13 @@ package struct FastRAGContextBuilder: Sendable {
         } else {
             try await wax.search(request)
         }
-        let scoringMetadata: [UInt64: FrameMeta] = if accessStatsManager != nil,
-                                                        clamped.deterministicNowMs == nil {
+        // Metas serve two consumers: access-stat scoring (as before) and the
+        // ordinal-recency term of answer-focused ranking, which needs creation
+        // timestamps. Frame ids are append-ordered today, but compaction may
+        // rewrite them, so the timestamp is the identity of "newer" — not the id.
+        let needsRecencyMetas = clamped.enableAnswerFocusedRanking && clamped.answerRecencyWeight > 0
+        let scoringMetadata: [UInt64: FrameMeta] = if (accessStatsManager != nil && clamped.deterministicNowMs == nil)
+                                                        || needsRecencyMetas {
             await wax.frameMetas(frameIds: response.results.map(\.frameId))
         } else {
             [:]
@@ -84,12 +89,32 @@ package struct FastRAGContextBuilder: Sendable {
                 maxWindow: searchTopK
             )
         let queryAnalyzer = QueryAnalyzer()
+        // Answer-focused ranking used to score the highlight-window preview, so
+        // WHICH excerpt the text engine happened to window decided the composite:
+        // two equally relevant notes measured 0.61 apart purely on excerpt luck
+        // (2026-09-01, superseded-value incident). For the small notes that
+        // dominate durable memory, score the full stored text instead; larger
+        // frames keep the preview fallback.
+        var rerankFullText: [UInt64: String] = [:]
+        if clamped.enableAnswerFocusedRanking {
+            let windowIds = accessRankedResults.prefix(max(0, clamped.answerRerankWindow)).map(\.frameId)
+            for frameId in windowIds {
+                guard let meta = try? await wax.frameMetaIncludingPending(frameId: frameId),
+                      meta.payloadLength <= 4096,
+                      let data = try? await wax.frameContentIncludingPending(frameId: frameId),
+                      let text = String(data: data, encoding: .utf8)
+                else { continue }
+                rerankFullText[frameId] = text
+            }
+        }
         let rankedResults = clamped.enableAnswerFocusedRanking
             ? Self.orderCandidatesForAnswer(
                 results: accessRankedResults,
                 query: query,
                 config: clamped,
-                analyzer: queryAnalyzer
+                analyzer: queryAnalyzer,
+                createdAtMsByFrame: scoringMetadata.mapValues(\.timestamp),
+                fullTextByFrame: rerankFullText
             )
             : accessRankedResults
         // The search request may be overfetched only to give access-aware
@@ -427,6 +452,11 @@ package struct FastRAGContextBuilder: Sendable {
         c.previewMaxBytes = max(0, c.previewMaxBytes)
         c.answerRerankWindow = max(0, c.answerRerankWindow)
         c.answerDistractorPenalty = min(1, max(0, c.answerDistractorPenalty))
+        if let raw = ProcessInfo.processInfo.environment["WAX_ANSWER_RECENCY_WEIGHT"],
+           let parsed = Float(raw) {
+            c.answerRecencyWeight = parsed
+        }
+        c.answerRecencyWeight = min(1, max(0, c.answerRecencyWeight))
         return c
     }
 
@@ -492,10 +522,57 @@ package struct FastRAGContextBuilder: Sendable {
         results: [SearchResponse.Result],
         query: String,
         config: FastRAGConfig,
-        analyzer: QueryAnalyzer = QueryAnalyzer()
+        analyzer: QueryAnalyzer = QueryAnalyzer(),
+        createdAtMsByFrame: [UInt64: Int64] = [:],
+        fullTextByFrame: [UInt64: String] = [:]
     ) -> [SearchResponse.Result] {
         let cappedWindow = min(max(0, config.answerRerankWindow), results.count)
         guard cappedWindow > 1 else { return results }
+
+        // Ordinal recency, scoped to raw-score NEAR-TIES only. Recency may break
+        // ties the engine itself could not separate; it must never override an
+        // engine margin. The first version boosted across the whole window and
+        // was measurably wrong: on a paraphrase query there is no term overlap
+        // for the relevance weights to defend, so a 0.12 boost lifted a newer
+        // wrong answer over the older semantically-correct one (the exact
+        // junk-promotion failure the earlier spike warned recency would cause).
+        // Candidates are clustered where adjacent raw scores sit within epsilon;
+        // ordinal newest-first boosts apply within a cluster and never across
+        // one. Frames without a known timestamp get no boost, not a guessed one.
+        var recencyBoost: [UInt64: Float] = [:]
+        if config.answerRecencyWeight > 0, !createdAtMsByFrame.isEmpty {
+            let window = Array(results.prefix(cappedWindow))
+            let byRawScore = window.sorted { $0.score > $1.score }
+            let epsilon: Float = 0.005
+            var cluster: [SearchResponse.Result] = []
+            func applyCluster() {
+                let stamped = cluster.compactMap { r in createdAtMsByFrame[r.frameId].map { (r.frameId, $0) } }
+                guard stamped.count > 1 else { cluster = []; return }
+                let newestFirst = stamped.sorted { lhs, rhs in
+                    if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                    return lhs.0 > rhs.0
+                }
+                // Geometric, not linear: linear spacing dilutes with cluster
+                // size (nine near-ties left 0.03 between adjacent ranks, under
+                // the ~0.05 phrasing noise of transcript-shaped notes, and the
+                // superseded value still won). Newest keeps the full weight,
+                // each older contender half the previous, so the newest-vs-rest
+                // gap does not shrink as clusters grow.
+                var weight = config.answerRecencyWeight
+                for entry in newestFirst {
+                    recencyBoost[entry.0] = weight
+                    weight /= 2
+                }
+                cluster = []
+            }
+            for candidate in byRawScore {
+                if let last = cluster.last, last.score - candidate.score > epsilon {
+                    applyCluster()
+                }
+                cluster.append(candidate)
+            }
+            applyCluster()
+        }
 
         let intents = analyzer.detectIntent(query: query)
         let queryTerms = Set(analyzer.normalizedTerms(query: query))
@@ -517,8 +594,11 @@ package struct FastRAGContextBuilder: Sendable {
 
         // Composite is only a sort key. Result.score stays Ranking's published score.
         func sortKey(_ result: SearchResponse.Result) -> Float {
-            var total = result.score
-            guard let preview = result.previewText, !preview.isEmpty else { return total }
+            var total = result.score + (recencyBoost[result.frameId] ?? 0)
+            // Full stored text when available; the preview is a highlight-window
+            // excerpt whose composition varies with match position, not content.
+            guard let preview = fullTextByFrame[result.frameId] ?? result.previewText,
+                  !preview.isEmpty else { return total }
 
             let previewLower = preview.lowercased()
             let previewTerms = Set(analyzer.normalizedTerms(query: preview))
@@ -593,7 +673,15 @@ package struct FastRAGContextBuilder: Sendable {
             let rhsKey = sortKey(rhs)
             if lhsKey != rhsKey { return lhsKey > rhsKey }
             if lhs.score != rhs.score { return lhs.score > rhs.score }
-            return lhs.frameId < rhs.frameId
+            // Exact ties resolve newest-first. The previous ascending order
+            // inverted raw search's newest-first tie-break, which is how a
+            // superseded value displaced its replacement (measured 2026-09-01).
+            if let lts = createdAtMsByFrame[lhs.frameId],
+               let rts = createdAtMsByFrame[rhs.frameId],
+               lts != rts {
+                return lts > rts
+            }
+            return lhs.frameId > rhs.frameId
         }
 
         if cappedWindow == results.count { return head }
