@@ -1,0 +1,801 @@
+# Design: the Wax store trust boundary
+
+Status: **proposed, not implemented.** No storage-format code should be written until this
+document is reviewed and accepted.
+
+Scope: `dwinter3/Wax` (fork). Driving epic: `dwinter3/claude-mux#3483`.
+Supersedes the mechanism in PR #2 (`cmux/phase2-store-identity`) and its companion
+`Docs/Fork/STORE_IDENTITY.md`.
+
+Everything in §1 was read in the source tree at `cmux/phase2-store-identity` (`7faf8e6`) and is
+cited to file and line. Claims are marked **verified** (read the code, or measured on disk) or
+**inferred**. Where I could not establish something, it says so.
+
+---
+
+## 0. What this document decides
+
+Wax's published security claim is that a foreign store is *"rejected before any content is
+disclosed"* and that a restricted broker *"fails closed."* Neither is true today. This design makes
+both true by moving the identity from a **frame inside the store** to a **signature over the store's
+file header**, and by binding that signature to the store's existing content-integrity root.
+
+The single sentence that drives the whole design:
+
+> **An identity stored as a frame can only be read by opening the store. Any check built on it is
+> therefore a check that happens after the content has been taken.**
+
+That is not an ordering bug. It is the design error, and it is why reordering the existing code
+cannot produce the claimed property (§6 tests that assertion rather than assuming it).
+
+---
+
+## 1. The findings, verified
+
+### 1.1 Finding 1 — the identity check runs after the content is taken
+
+**Verdict: confirmed, and worse in detail than summarised.**
+
+`AgentBrokerService.init` opens the store fully, assigns it, and only then verifies identity
+(`Sources/Wax/Broker/AgentBrokerService.swift:116-148`):
+
+```swift
+openedLongTermMemory = try await EmbeddingReadinessBinding.openOrchestrator(at: longTermStoreURL, …)
+self.longTermMemory = openedLongTermMemory
+if let storeIdentityRequirement {
+    do { self.storeIdentity = try await openedLongTermMemory.bindStoreIdentity(…) }
+    catch { try? await openedLongTermMemory.close(); throw error }
+}
+```
+
+What has already happened by the time `bindStoreIdentity` is called — all **verified**:
+
+| Step | Where | Effect on a foreign store |
+|---|---|---|
+| File opened with `repair: true` | `WaxCore/Wax.swift:610-611` (`open(at:options:)` delegates to `open(at:repair:true)`) | — |
+| Exclusive `flock` acquired | `Wax.swift:635-640` | the foreign store is locked by the rejecting process |
+| Header pages A/B read, TOC decoded, WAL replayed | `Wax.swift:642-643`, `:673`, `:714` | attacker-controlled structure parsed before any authentication |
+| **File truncated** | `Wax.swift:800-804` — `if repair, fileSize > requiredEnd { try file.truncate(to: requiredEnd); try file.fsync() }` | **a foreign store is written to before it is judged** |
+| Read-write session opened | `Orchestrator/MemoryOrchestrator.swift:454` — `wax.openSession(.readWrite(.wait), …)` | writer lease taken (in-process only, no disk write — `Wax.swift:371-386`) |
+| **Full-text index copied to a temp file on disk** | `WaxSession.swift:73-78` → `WaxTextSearch/FTS5SearchEngine.swift:81-86` → `:52-64` | see below |
+| Vector index loaded into memory | `WaxSession.swift:83-96` | B's embeddings resident in A's process |
+
+The index copy is the sharpest part. `FTS5SearchEngine.deserialize` writes the store's committed
+lexical index straight to a new file:
+
+```swift
+let storeDirectory = FileManager.default.temporaryDirectory
+    .appendingPathComponent("wax-fts5-\(UUID().uuidString)", isDirectory: true)
+…
+let dbURL = storeDirectory.appendingPathComponent("fts.sqlite")
+FileManager.default.createFile(atPath: dbURL.path, contents: nil)
+```
+
+and the index is a **contentful** FTS5 table, not a postings-only one
+(`WaxTextSearch/FTS5Schema.swift:8`):
+
+```sql
+CREATE VIRTUAL TABLE IF NOT EXISTS frames_fts USING fts5(content, tokenize = 'unicode61')
+```
+
+There is no `content=''` external-content option, so the full original text of every indexed frame
+lives in the fts5 shadow tables. **The searchable index stores content, not identifiers** —
+confirmed. So refusing pod B's store still materialises B's complete indexed text as a file on
+disk, under a name the rejecting process chose, before the refusal.
+
+No explicit mode is set on that temp file (**verified** — `createFile(atPath:contents:)` with no
+attributes), so it takes the process umask. On macOS `FileManager.default.temporaryDirectory` is
+the per-user `$TMPDIR`, so this is not a cross-*user* exposure — but every agent in this fleet runs
+as the **same** operating-system user, so it is readable by any sibling agent for the lifetime of
+the temp directory (**inferred** from the code plus the fleet's documented single-UID model; not
+measured live).
+
+**The write half.** The rejection path is `try? await openedLongTermMemory.close()`, and
+`MemoryOrchestrator.close()` (`MemoryOrchestrator.swift:2010-2044`) begins `try await flush()` and
+can end by calling `promoteValidatedLiveSetCandidateIfNeeded`, which rewrites the source store.
+Both are wrapped so their errors are discarded. Combined with the repair truncate at open, a
+rejected foreign store can be modified twice on its way out.
+
+**One thing the claim gets right:** the socket is not yet listening when the refusal happens, so
+*"before the broker socket or MCP server becomes available"* is literally true. It is the phrase
+*"before content disclosure"* that is false.
+
+### 1.2 Finding 2 — the signature signs a name tag, not the contents
+
+**Verdict: confirmed exactly as stated.**
+
+The signed payload is a fixed string with five fields and nothing derived from the store
+(`WaxCore/StoreIdentity.swift:180-186`):
+
+```swift
+Data("wax-store-identity\nv=\(version)\npod=\(podID)\nstore=\(storeID…)\nissued=\(issuedAtMs)\nissuer=\(issuerKeyID)\n".utf8)
+```
+
+No content hash. No generation. No revocation field, no expiry, no `not_after`.
+
+The admission rule is claim equality, not content binding
+(`Sources/Wax/StoreIdentityBinding.swift:44-55`): the store's embedded claim must verify, must carry
+the expected pod id, must have the same `storeID`, and must be `==` the broker's configured claim.
+
+That makes the transplant trivial and **needs no private key**. The claim is not secret — it is
+written into the store as a system frame (`StoreIdentityBinding.swift:60-79`) and it is also a file
+on disk that the broker is pointed at by path (`--store-identity-claim-file`). An attacker who can
+read pod A's store or A's config directory has A's claim. Building a store that contains
+attacker-chosen frames plus that exact claim produces a store A's own broker accepts as its own
+memory. The failure is therefore worse than disclosure: it is **acceptance of attacker-chosen
+content as trusted pod memory**, and the response is then stamped
+`"scope_verified": true` (`AgentBrokerService.swift:328-346`).
+
+**The empty-store branch makes it easier**, as stated (`StoreIdentityBinding.swift:29-38`): any
+store with no live frames is branded with the configured claim and returned as verified.
+
+**What does hold.** Pod ids are signed and checked, so B's claim cannot be replayed as A's —
+`StoreIdentityAuthority.verify` raises `.foreign(expected:observed:)` on a pod mismatch
+(`StoreIdentity.swift:143-148`). The synthetic lab's four-direction cross-pod rejection result is
+real and this design keeps it.
+
+**A related gap found while checking this.** `WaxTOC` already carries a `merkleRoot: Data` field
+(`WaxCore/FileFormat/WaxTOC.swift:50`), documented as *"32-byte Merkle root for integrity
+verification"* (`WaxCore.docc/Articles/FileFormat.md:71`). Grepping `Sources/` and `Tests/` finds
+**no code that ever computes or assigns it** outside `emptyV1()`'s zero-fill and the decoder. It is
+a declared-but-unenforced field. Called out because §3 needs the reader to know a content root does
+*not* exist today, even though the format reserves a slot for one.
+
+### 1.3 Finding 3 — the check is off unless explicitly enabled
+
+**Verdict: confirmed, both halves, verbatim.**
+
+MCP server (`Sources/WaxMCPServer/main.swift`):
+
+```swift
+@Option(name: .customLong("access-role"), …)
+var accessRole = WaxMCPAccessRole.unrestricted.rawValue      // the product default
+…
+if role == .unrestricted { return .unrestricted }             // early return, no binding required
+…
+if podID == nil, claimFile == nil, publicKeyFile == nil { return nil }   // no identity requirement
+```
+
+CLI daemon (`Sources/WaxCLI/DaemonCommand.swift:101-104`):
+
+```swift
+let values = [expectedPodID, storeIdentityClaimFile, storeIdentityPublicKeyFile]
+if values.allSatisfy({ $0 == nil }) { return nil }
+```
+
+`nil` flows to `AgentBrokerService(storeIdentityRequirement: nil)`, which sets
+`self.storeIdentity = nil` and serves the store (`AgentBrokerService.swift:145-147`). And
+`WaxMCPAccessPolicy.unrestricted` returns `true` from `allows(canonicalToolName:)` for every tool
+and carries `allowGlobalRecall: true` (`WaxMCPAccessPolicy.swift:21-28, 63-70`).
+
+The review's own caveat is also correct: `pod-lead` and `delegate` **do** require a bound pod id and
+then require all three identity options together, so the *restricted* roles are right. The defect is
+that the default is not one of them.
+
+### 1.4 Two things I found that were not in the brief
+
+**(a) A second unauthenticated production open path.** Only two non-test call sites construct
+`AgentBrokerService`. One is the daemon. The other is
+`WaxCLI/BrokerForwardingCommands.swift:350`, reached by the global `--direct-store` flag
+(`WaxCLI/StoreOptions.swift:10-11`), which passes no identity requirement at all. `--direct-store`
+is on the shared option group, so it is available on every command that takes store options. PR #3's
+own description independently notes that `--direct-store` also bypasses the retention filter. It is
+a shipped, documented, un-gated read path into the same file.
+
+**(b) The MCP layer never checks the provenance it advertises.** The `provenance` /
+`scope_verified` object is produced in the daemon
+(`AgentBrokerService.swift:328-346`); grepping `Sources/WaxMCPServer/WaxMCPTools.swift` for
+`provenance` or `scope_verified` returns nothing. The stamp is decoration on a response, not a gate
+a client enforces.
+
+### 1.5 One hypothesis I formed and then refuted
+
+I expected an identity-configured `wax-mcp` to be able to attach to an already-running
+identity-*less* daemon, because `AgentBrokerClient.ensureAvailable` returns early when a live
+socket answers a `stats` ping (`AgentBrokerClient.swift:92-102`) and never compares configurations.
+
+It cannot, because the socket *name* is a hash that already includes the identity configuration
+(`Sources/Wax/Broker/AgentBrokerProtocol.swift:456-461`):
+
+```swift
+let identityKey = storeIdentity.map { "\($0.expectedPodID)|\(expandPath($0.claimFilePath))|\(expandPath($0.publicKeyFilePath))" } ?? "unbound"
+let key = "\(expandedStore)|…|\(identityKey)|…"
+let socketName = "\(stableHexHash(key)).sock"
+```
+
+Bound and unbound configurations land on different sockets. Recording the refutation because the
+design below relies on that property — and because it exposes a smaller real issue: the key uses the
+claim and public-key **file paths**, not their contents. Rotating a claim in place, without
+restarting, leaves a running daemon serving under the superseded identity at the same socket
+address. §4.4 fixes that by keying on digests.
+
+---
+
+## 2. The property to be established
+
+Stated so that each clause is separately testable:
+
+- **P1 — Authenticate before reading.** No byte of the table of contents, of any frame payload, of
+  the lexical index, or of the vector index is read, and no derived artefact is written anywhere,
+  until the store's identity has been verified from a self-contained, authenticated header.
+- **P2 — Authenticate before writing.** A store that has not been admitted is never written to:
+  not truncated, not repaired, not flushed, not compacted, not branded.
+- **P3 — Bind the label to the bytes.** A valid identity cannot be moved onto different content
+  without possession of a secret. Copying a public claim is not sufficient.
+- **P4 — No off switch on a pod-facing path.** There is no flag, environment variable, default
+  value, or omitted argument by which a pod-facing broker serves an unverified store.
+- **P5 — Authenticate the transport.** A connection to the broker is authenticated, and its limits
+  are stated rather than implied.
+
+P1 and P2 are what Finding 1 breaks. P3 is Finding 2. P4 is Finding 3. P5 is the requirement the
+review added.
+
+---
+
+## 3. Design
+
+### 3.1 The insight the design rests on
+
+Wax already has a complete, **enforced** integrity chain from the file header down to every payload
+byte. It is only missing a signature at the root.
+
+```
+header page (4 KiB, duplicated A/B)
+  headerChecksum  = SHA-256 over the page with the checksum field zeroed   [WaxHeaderPage.swift:318-330]
+  tocChecksum     = SHA-256 of the encoded TOC                             [Wax.swift:508-532]
+      └── TOC
+            frames[].checksum / .storedChecksum   (32 B each)              [FrameMeta.swift:27,122-129]
+            indexes.lex.checksum                  (the FTS index bytes)    [IndexManifests.swift:4-9]
+            indexes.vec.checksum                  (the vector index bytes)
+            timeIndex.checksum, segmentCatalog entries
+```
+
+Every one of those is **verified on read**, not merely recorded — `Wax.swift` raises
+`checksumMismatch` at lines 2510, 2528, 2555, 2579, 2709 (lex index), 2783 (vec index), 2990, 2994,
+3016 and 3038 (segments).
+
+So the content root already exists in substance: `tocChecksum` transitively commits to every frame
+payload and both index blobs. It is unsigned, and it is not consulted before the store is opened.
+
+**Consequence: no new Merkle tree is needed.** P3 is achieved by signing a header that already
+commits to the content. The unused `merkleRoot` field stays unused, or is retired; adding a second
+tree would be work for a property the first one already provides.
+
+### 3.2 Format v1.1 — the Store Identity Block
+
+The header page is 4096 bytes and currently uses offsets `0…208`
+(`WaxHeaderPage.swift:5-19`, `:117-152`). Bytes `208…4096` are zero-filled and unread —
+3888 bytes free, in a page that is already A/B-duplicated and already checksummed. The identity
+goes there. Nothing moves; no offset of any existing field changes.
+
+Proposed layout, inside each header page:
+
+| Offset | Size | Field |
+|---|---|---|
+| 208 | 8 | `identity_magic` = `"WAXID001"` |
+| 216 | 2 | `identity_version` (= 1) |
+| 218 | 2 | `certificate_length` |
+| 220 | 4 | reserved (zero) |
+| 224 | 32 | `certificate_digest` — SHA-256 of the DER/JSON certificate bytes |
+| 256 | 64 | `header_signature` — Ed25519 over the signing payload below |
+| 320 | `certificate_length` | the embedded **store certificate** (see §3.3) |
+
+`specMinor` moves `1.0 → 1.1`, so `specVersion` becomes `0x0101`. Both `encodeWithChecksum` and
+`decodeUnchecked` currently require exact equality with `Constants.specVersion`
+(`WaxHeaderPage.swift:107-109`, `:216-219`), so this is **fail-closed in both directions**: a stock
+v1.0 binary refuses a v1.1 store rather than ignoring the identity block, and a v1.1 binary refuses
+a v1.0 store except on the one explicitly-named legacy path in §5.
+
+The signing payload is a canonical, length-prefixed encoding of exactly:
+
+```
+"wax-store-header-v1" ‖ certificate_digest ‖ pod_id ‖ store_id
+                      ‖ epoch ‖ file_generation ‖ toc_checksum
+```
+
+`toc_checksum` is the existing header field. `file_generation` is the existing monotonic
+`fileGeneration` (`WaxHeaderPage.swift:57`). Both are already there; the signature simply commits to
+them. `headerPageGeneration` is deliberately **excluded** so that an A/B page flip does not
+invalidate a signature that has not otherwise changed — but see §7 Q3, this needs a second opinion.
+
+### 3.3 Two keys, two jobs
+
+The reason today's design has no secret to steal is that it has no secret at all. Introducing one is
+unavoidable for P3, so the question is which secret, held where.
+
+**Issuer key — offline, per provisioning authority.** Signs a **store certificate**:
+
+```
+{ version, pod_id, store_id, store_writer_public_key, epoch, not_before_ms, not_after_ms, issuer_key_id }
+```
+
+This is the direct descendant of today's claim, with one change that carries the whole design: it
+certifies a **key**, not a name. Private half never touches a pod host; identical operational model
+to today (`Docs/Fork/STORE_IDENTITY.md` "Provisioning"), so the existing `wax-cli store-identity
+keygen|issue|inspect` UX survives nearly intact.
+
+**Store writer key — per store, on the pod host, mode 0600.** Signs the header page on every commit.
+This is the secret an attacker must now obtain. It is per store, so compromising one pod's writer key
+does not let the attacker forge another pod's store, and it can be rotated by re-issuing a
+certificate with a higher `epoch` without touching the issuer key's trust anchor.
+
+**What the boundary now costs an attacker.** Today: read a public claim, place it beside chosen
+content. After: obtain a specific store's 0600 writer key. Under a single-UID fleet that is a lower
+bar than it sounds, and §4.5 says so plainly rather than letting the claim imply otherwise. It is
+nonetheless the difference between "no secret required" and "a secret required", which is the
+difference the property needs.
+
+### 3.4 Admission — the new open path
+
+`Wax.open` gains a **required, un-defaulted** parameter:
+
+```swift
+package static func open(at url: URL, admission: StoreAdmissionPolicy, options: WaxOptions = .init()) async throws -> Wax
+```
+
+```swift
+package enum StoreAdmissionPolicy {
+    case authenticated(issuerPublicKey: Data, expectedPodID: String, minimumEpoch: UInt64, generationPin: GenerationPin?)
+    case unauthenticated(reason: UnauthenticatedReason)   // named, greppable, refused on pod paths
+}
+```
+
+No default value. An omitted argument becomes a **compile error**, not a runtime `nil`. That is the
+structural answer to Finding 3: the mechanism that produced the default-off is the optional
+parameter with the `nil` default (`AgentBrokerService.swift:40`), and removing the default is what
+prevents it recurring.
+
+Ordered open sequence. Steps 1–5 touch only the first 8192 bytes and are all reads:
+
+1. `open(2)` **read-only**. Not read-write. Not `O_TRUNC`.
+2. Read the 8192-byte header region. Verify `headerChecksum` on A and B; select by
+   `headerPageGeneration` (existing logic, `WaxHeaderPage.swift:299-317`).
+3. Parse the Store Identity Block. Absent, or `identity_magic` wrong → refuse
+   (`store_identity_absent`).
+4. Verify the embedded certificate against the configured issuer public key. Check `pod_id` equals
+   the expected pod, `store_id` matches the certificate, `not_before ≤ now ≤ not_after`,
+   `epoch ≥ minimumEpoch`.
+5. Verify `header_signature` with the certificate's `store_writer_public_key` over the §3.2 payload.
+   Check `file_generation` against the rollback pin (§3.6).
+6. **Only now** re-open read-write (or upgrade the descriptor), take the `flock`, replay the WAL,
+   decode the TOC and check `SHA256(toc) == header.tocChecksum` (already implemented,
+   `Wax.swift:673`).
+7. **Only now** may repair truncate run.
+8. **Only now** may a session open, the FTS index deserialize, or vectors load.
+
+Two properties fall out that are worth naming because they are what make the ordering safe rather
+than merely different:
+
+- Repair only removes bytes **past** the last valid footer (`Wax.swift:786-804`); it never touches
+  the header region. So verify-then-repair leaves the signature valid. There is no ordering conflict
+  to resolve.
+- Steps 2–5 parse a **fixed-offset, fixed-size** structure. Unlike reading an identity *frame*, they
+  never consult attacker-controlled offsets to decide where to read next. That is the qualitative
+  difference between this and any reordering of the current code, and it is why the identity must
+  leave the frame layer.
+
+**The refusal path is `close(fd)` and nothing else.** No flush. No live-set promotion. No
+`try?`-swallowed close of a half-built orchestrator, because no orchestrator exists yet. This is a
+rule, not an implementation note, and §6 makes it a test.
+
+### 3.5 Writing
+
+Every commit that changes `tocChecksum` or `fileGeneration` must re-sign the header page before it
+is written. The signing point is the existing header-write path — `Wax.swift:1791-1846`, where
+`tocChecksum` is already recomputed and assigned into the header, and `:3105-3115`, which computes
+the A/B page offset. One signature per commit; an Ed25519 sign is on the order of tens of
+microseconds against a commit that already does an `fsync`, so this is not expected to be a
+measurable cost (**inferred** — must be measured, §6).
+
+Writers must therefore hold the store writer key. A reader-only broker does not, and should not, be
+given it.
+
+### 3.6 Rollback
+
+The signature makes forgery hard and says nothing about freshness. An attacker holding an **older,
+genuinely signed** copy of the same store can present it, and every check in §3.4 passes.
+
+Defence: `file_generation` is monotonic and signed. The broker keeps a small 0600 pin file per
+`store_id`, outside the store, recording the highest generation it has admitted, and refuses a
+lower one (`store_identity_rollback`). Honest limits, stated rather than buried:
+
+- A **first** open has nothing to compare against. Trust-on-first-use, unless the provisioning
+  receipt records the generation at issue time — which it should, and which the `issue` command
+  should therefore emit.
+- An attacker who can delete the pin file resets the protection. The pin is a detector, not a
+  boundary.
+
+This is deliberately the weakest part of the design and is called out as such.
+
+### 3.7 Confidentiality — explicitly out
+
+This design authenticates. It does not encrypt. Anything that can read the file can read its bytes
+without going through a broker, exactly as `Docs/Fork/STORE_IDENTITY.md` "Boundary" already admits.
+
+Per-store AEAD was the other option offered. Assessment, so the choice is on the record rather than
+implied:
+
+- **Cost:** every payload and index blob becomes a sealed box; `--direct-store` tooling, compaction,
+  sparse-WAL handling, and any future mmap path all change; the checksum chain is partly duplicated
+  by AEAD tags.
+- **Benefit, here:** small. The decryption key must be reachable by the broker, which runs as the
+  same UID as every other agent on this machine. AEAD would defend an **offline copy** — a store
+  exfiltrated to another host, or a stolen backup — and little else in this deployment.
+- **Recommendation:** not now. Revisit as an independent decision if stores ever leave the host, or
+  if the key can be held somewhere the UID cannot reach (Keychain with an access-control list, or
+  the Secure Enclave). Signing gives P3 on its own; encryption is a different property with a
+  different justification and should not ride in on this one.
+
+---
+
+## 4. Closing the remaining paths
+
+### 4.1 Mandatory admission
+
+- `Wax.open` — required `admission` argument, no default (§3.4).
+- `AgentBrokerService.init` — `storeIdentityRequirement` becomes non-optional. This is the line that
+  carried the defect (`AgentBrokerService.swift:40`).
+- `DaemonCommand` — omitting all three identity options becomes an error, not `nil`.
+- `wax-mcp --access-role` — **no default value**. Omitting it is an error. `unrestricted` survives
+  as an explicit, single-user, non-pod mode, and additionally requires
+  `WAX_MCP_UNSAFE_NO_POD_BINDING=1` so that it cannot be reached by a partially-written launch
+  script. Rationale for keeping it at all: upstream's single-user CLI users are real, and the fork
+  should diverge on the *default*, not on the capability.
+
+### 4.2 `--direct-store`
+
+`--direct-store` opens the same file with no identity requirement
+(`BrokerForwardingCommands.swift:350`). Rule: **a store that carries a Store Identity Block can only
+be opened by a caller that satisfies it.** `--direct-store` therefore requires
+`--issuer-public-key-file` and `--expected-pod-id`, or it refuses. As a side effect this also closes
+the retention-filter bypass that PR #3 documents.
+
+### 4.3 Provenance becomes a gate
+
+The MCP layer must **require** the `provenance` object on every broker response it forwards and fail
+the tool call if it is missing (`WaxMCPTools.swift` currently never mentions it). An advertised
+attestation that no consumer checks is a label, and this codebase has enough of those.
+
+### 4.4 Socket identity keying
+
+`AgentBrokerProtocol.swift:456-458` keys the socket name on the identity **file paths**. Change to
+the SHA-256 of the certificate bytes and of the issuer public key. A rotated claim then lands on a
+different socket and cannot be answered by a daemon holding the superseded identity.
+
+### 4.5 Socket authentication, and its honest limit
+
+Two mechanisms:
+
+1. **Peer credential check.** `getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, …)` on macOS,
+   `SO_PEERCRED` on Linux, after `accept`. Refuse any peer whose effective uid differs from ours.
+   Today `accept(listener, nil, nil)` discards the peer entirely
+   (`WaxCLI/DaemonCommand.swift:244`).
+2. **Connection token.** The daemon mints 32 random bytes at start, writes them 0600 beside the
+   socket, and requires them as the first field of every request.
+
+**And the limit, which must appear in the claim.** Measured: the broker socket's parent directory is
+`drwx------` (`~/.local/share/waxmcp/broker`, observed on this machine 2026-09-01; set by
+`ensurePrivateDirectory`, `AgentBrokerProtocol.swift:507-530`). That excludes other **users**. Every
+agent in this fleet runs as the **same** user. So neither mechanism above creates a boundary
+*between agents on this host*: a peer-credential check passes for all of them, and any of them can
+read the token file.
+
+Three options, for the operator, not for me:
+
+| Option | What it buys | Cost |
+|---|---|---|
+| **A — one UID per pod** | A real boundary. The only mechanism on macOS that actually separates same-machine agents without entitlements. | Significant: per-pod accounts, file ownership, launch changes across claude-mux. |
+| **B — accept it, and say so** | Nothing technical. The claim stops overstating. | The identity boundary is between **stores**, not between agents on one host. |
+| **C — gateway-only client** | Raises the bar to reading another process's environment or descriptors. A real increase; not a boundary. | Moderate: the claude-mux `wax-pod-gateway` becomes the sole client and holds the token in-process only. |
+
+Recommendation: **C now, B in the claim, A only if pod memory ever holds data whose exposure to a
+sibling agent matters** — which, per the epic, is precisely the Mercury question. This is one of the
+decisions §8 asks for.
+
+---
+
+## 5. On-disk format change and migration
+
+### 5.1 The population
+
+**Measured, 2026-09-01:** every `.wax` file on this machine — 23 of them — is inside a disposable
+spike lab (`spikes/wax/lab/`, `spikes/wax-capture/lab/`, `spikes/.corpus/wax-phase2-seeds/`). No
+claude-mux profile references `waxmcp`, `wax-mcp`, or `WAX_BROKER_DIR`. Consistent with the epic,
+which states no pod traffic is authorised.
+
+**So the fork's production migration population is zero.** This is the single most important
+migration fact and it should shape the plan: v1.1 can be made mandatory-on-create with no in-place
+migration path for our own deployment. Lab stores are re-created, not migrated. Any plan that
+budgets for a fleet migration is budgeting for a population that does not exist.
+
+Two smaller populations remain, and they are what the tooling below is for:
+
+- **Upstream v1.0 stores** (`christopherkarani/Wax` users, and anyone on published `waxmcp`). The
+  version bump makes their binaries refuse our stores and ours refuse theirs. Both directions fail
+  closed, which is correct, and it must be recorded in `FORK_DELTA.md` as a deliberate, permanent
+  divergence with no retirement condition.
+- **A lab store someone decides is worth keeping** — for example the seed corpus that
+  `dwinter3/claude-mux#3752` designates as its replay baseline. That one is worth an adopt path.
+
+### 5.2 `wax-cli store adopt`
+
+The one-way migration, and also the tool that `Docs/Fork/STORE_IDENTITY.md` already promises but
+which does not exist — **verified**: `StoreIdentityCommand` declares only
+`subcommands: [Keygen.self, Issue.self, Inspect.self]`
+(`WaxCLI/StoreIdentityCommand.swift:15`), so the documented *"explicit offline migration is
+required"* for an unlabelled populated store names a procedure nothing implements.
+
+```
+wax-cli store adopt --store-path X.wax \
+                    --certificate cert.json \
+                    --writer-key writer.private \
+                    --issuer-public-key issuer.public \
+                    [--accept-unauthenticated-source]
+```
+
+Behaviour:
+
+1. Opens under `.unauthenticated(reason: .adoptingLegacyStore)` — the one path that accepts
+   `specVersion == 0x0100`.
+2. **Verifies the whole existing chain first**: every frame checksum, both index manifests, the
+   TOC checksum. Refuses on any mismatch. Adopting a store you cannot fully verify would sign
+   whatever is there, which is the transplant attack performed by our own tool.
+3. Requires `--accept-unauthenticated-source`, typed, with the store path echoed. Adoption asserts
+   provenance the tool cannot check; the operator is the one asserting it and should have to say so.
+4. Writes the identity block and signature into **both** header pages, bumps `specMinor` to 1, and
+   drops the legacy `wax_store_identity` system frame if present.
+5. Prints a receipt: store id, pod id, certificate digest, epoch, `file_generation` at adoption,
+   and the file's SHA-256 before and after. The generation goes in the receipt so §3.6's pin has a
+   trustworthy origin.
+
+Reverse direction: none. There is no un-adopt. Rollback is restoring the pre-adoption copy, which
+is why the receipt records the before-hash.
+
+### 5.3 What the empty-store branch becomes
+
+Today an empty store is silently branded on first restricted open
+(`StoreIdentityBinding.swift:29-38`). That disappears. A store is created with its identity by
+`wax-cli store create --certificate … --writer-key …`, or it is adopted. **A broker never brands a
+store.** Branding is a provisioning act, and the current design lets a serving process perform it on
+any file that happens to have no live frames.
+
+---
+
+## 6. The three open pull requests
+
+The reviewer's position is that reordering cannot rescue them and the property must be redesigned
+first. I was asked to test that rather than adopt it.
+
+### 6.1 Testing the claim
+
+**Partly overstated, and the distinction matters.**
+
+Reordering *can* do real good. A reordered `bindStoreIdentity` could read the header and TOC, read
+the single identity frame, and check it **before** opening a read-write session, before
+`FTS5SearchEngine.load`, and before the vector load. That would remove the temp-file index spill,
+the vector residency, and the writer lease. It is a genuine reduction in blast radius and it is
+cheap.
+
+Reordering *cannot* produce the property, for reasons that are independent of order:
+
+- **Finding 2 is order-invariant.** A signature over `{version, pod, store, issued, issuer}` proves
+  nothing about the bytes whenever you check it. The transplant works against a reordered check
+  exactly as well as against the current one.
+- **Finding 3 is order-invariant.** A check that defaults to absent is absent no matter when it
+  would have run.
+- **The empty-store branding is semantic**, not sequential.
+- **A frame-based identity forces you to parse attacker-controlled structure to find it.** You must
+  decode a TOC you have not authenticated in order to learn where the claim lives. That is a
+  smaller surface than an FTS spill, but it is not "before any content is read", and it cannot be
+  made so while the identity lives in a frame.
+
+So: reordering is a **mitigation worth landing**, not a rescue. The reviewer's conclusion —
+redesign before storage-format code — stands. The reasoning needs the correction above, because
+"reordering achieves nothing" would wrongly discard a cheap improvement.
+
+### 6.2 Recommendations
+
+**PR #1 — `cmux/phase1-security` → `main`. Land it, after one change.**
+
+Its substance is independent of the identity design: 0700/0600 modes, HTTP token enforcement even
+on loopback, role-scoped tool ACLs, `corpus_search` project/repo filters, path fixes, and eight
+fail-first tests. None of it depends on the storage format, and all of it is strictly better than
+`main`.
+
+The one change: **`--access-role` must not default to `unrestricted`.** That default is the carrier
+of Finding 3, and it enters the codebase in this PR. Make the option required (§4.1). Everything
+else stands as written.
+
+This is also the answer to "is anything cheaply and safely fixable in isolation": yes, this, plus
+§6.3. I have not made either change — the brief says do not implement, and I have not.
+
+**PR #2 — `cmux/phase2-store-identity`. Close it. Do not merge, do not rework.**
+
+Every load-bearing element is what this design replaces: identity as a frame, verification after
+open, a signature over a name tag, an optional requirement, and broker-side branding of empty
+stores. Reworking it in place would leave two identity systems in the tree and a `STORE_IDENTITY.md`
+that documents the weaker one.
+
+Carry forward explicitly, so closing it does not lose the work:
+
+- `StoreIdentityAuthority` — Ed25519 primitives, pod-id normalisation, key-id derivation,
+  canonical encoding. Reused nearly unchanged for the certificate in §3.3.
+- The CLI `keygen | issue | inspect` shape and its 0600-output, refuse-to-overwrite behaviour.
+- The error vocabulary: `foreign_store_scope`, `store_identity_untrusted`,
+  `store_identity_claim_mismatch`. Extended, not replaced.
+- `Phase2StoreIdentityAcceptanceTests` — the four tests become v1.1 tests. They will be **red** until
+  §3 lands, which is the correct state for them to be in.
+
+Split out and land separately, because they are unrelated to identity and are being held hostage by
+the stack: `purgeSessionsOnEnd` (scratch reclamation on session end) and the `corpus_search`
+`project` / `repo` filters, if the latter is not already fully in PR #1.
+
+**PR #3 — `cmux/phase3-capture-admission`. Rebase onto PR #1 and judge it on its own merits.**
+
+Capture admission is orthogonal to the trust boundary — it decides what deserves to be remembered,
+not who may read it. Its evidence is the strongest of the three (fail-first 0/6 → 6/6; the four
+quarantined frames matched the four found independently by corpus inspection; a positive control
+that a suppress-everything gate would fail). It is currently stacked on PR #2 and would be closed
+along with it, which would be an accident rather than a decision.
+
+Rebase it onto `cmux/phase1-security`. One real interaction to flag for its reviewer: it changes the
+durable write path, and §3.5 adds a signing step to every commit. That is a merge cost, not a
+conflict of substance, and it argues for landing PR #3 **before** the v1.1 work rather than after.
+
+### 6.3 The second isolated fix
+
+Independent of everything above, and safe on its own: **the rejection path in
+`AgentBrokerService.init` must not call `close()`.** Replacing
+`try? await openedLongTermMemory.close()` with a non-flushing release removes the write half of
+Finding 1 without touching the format. It is a few lines. It does not fix the disclosure half and
+must not be described as if it did.
+
+---
+
+## 7. Phasing
+
+Each phase leaves the tree in a state that is defensible on its own terms — meaning its documented
+claims are true at the end of it, even if the property is not yet complete.
+
+**P0 — Say the true thing. No code.**
+Retract the disclosure claim in `Docs/Fork/STORE_IDENTITY.md`, in `FORK_DELTA.md`, and in PR #2's
+description. Replace with §1's findings. Defensible because the fork stops asserting a property it
+does not have. Nothing ships; nothing regresses. This should happen before anything else, including
+before this design is accepted.
+
+**P1 — Land the independent wins.**
+PR #1 with `--access-role` required; PR #3 rebased; §6.3's rejection-path fix. Optionally the
+cheap reorder from §6.1, clearly labelled as a blast-radius reduction and not as the property.
+Defensible: strictly better than `main`, and it claims nothing new.
+
+**P2 — Format v1.1 and the open path.**
+The header block, the certificate, the signature, the eight-step admission sequence, the
+no-write-before-admission rule, `store create`, `store adopt`. Behind this phase, `.unauthenticated`
+is the only way to open a v1.0 store and it is confined to `wax-cli` and tests.
+Defensible only when complete; a half-landed format is not a state to stop in, which is why it is
+one phase and not three.
+
+**P3 — Make it mandatory.**
+Non-optional admission at every entry point (§4.1), `--direct-store` gated (§4.2), provenance
+enforced by the MCP layer (§4.3), the rollback pin (§3.6). Defensible: v1.1 exists, so requiring it
+is now possible without breaking every path at once.
+
+**P4 — Transport.**
+Peer-credential check, connection token, socket keyed on digests (§4.4), and the recorded decision
+from §4.5's A/B/C.
+
+**P5 — Confidentiality.** A separate decision with its own justification (§3.7). Not part of this
+property and not part of the claim.
+
+### Proof obligations
+
+`dwinter3/claude-mux#3752` sets the rule this design is bound by: every claimed defect gets a
+fail-first test demonstrated red before any fix. Applied here, the tests that must exist and must be
+red first:
+
+1. **Byte-identity across a refusal.** Record the store file's SHA-256 and mtime, present it to a
+   broker configured for a different pod, assert refusal, assert both unchanged. This is the test
+   that would have caught the repair truncate and the flushing close.
+2. **No index spill.** Enumerate `$TMPDIR/wax-fts5-*` before and after a refused open; assert the
+   set is unchanged. Needs a positive control: the *same* assertion against an **accepted** open
+   must show the directory appearing, otherwise a broken observer reports a clean zero.
+3. **Transplant.** Build a store containing attacker-chosen frames plus a byte-exact copy of pod A's
+   valid claim/certificate, present it to A's broker, assert refusal. Must be red today — this is
+   Finding 2's missing test, and its absence is why the property was believed.
+4. **No default-off.** Launch each pod-facing entry point with every identity option omitted; assert
+   each refuses to start. One case per entry point, enumerated, because the defect was that one
+   entry point differed from the others.
+5. **Rollback.** Admit generation N, then present a genuinely-signed generation N−1; assert refusal.
+6. **Adopt refuses a corrupt source.** Corrupt one frame payload byte, run `store adopt`, assert it
+   refuses rather than signing.
+7. **Commit cost.** Measure signing overhead per commit against the existing `fsync`. §3.5 asserts
+   it is not measurable; that is an inference and must be measured or withdrawn.
+
+---
+
+## 8. Decisions needed before implementation
+
+1. **Socket boundary (§4.5).** A (per-pod UID), B (accept and state it), or C (gateway-only client)?
+   My recommendation is C now and B in the claim, with A reserved for Mercury. This changes what
+   the claim may say, so it must be settled before §9 is published.
+2. **Store writer key custody (§3.3).** File at 0600 beside the store, or macOS Keychain with an
+   access-control list? The file is simpler and matches current practice; the Keychain is the only
+   option that puts the key somewhere a sibling agent under the same UID cannot trivially read.
+3. **`headerPageGeneration` in the signing payload (§3.2).** Excluded so an A/B flip does not
+   invalidate an otherwise-unchanged signature. I am not confident this is right and would like it
+   reviewed specifically — if a flip can occur without a `tocChecksum` or `fileGeneration` change,
+   excluding it is correct; if it cannot, including it is strictly safer.
+4. **Upstream.** The version bump is a permanent, non-retirable fork divergence. Offer v1.1 upstream
+   as a spec proposal, or hold it as fork-only? The epic's fork-governance section says offer
+   generally useful changes but never depend on acceptance; this qualifies as generally useful.
+
+---
+
+## 9. What the claim will say when this lands
+
+Replacing the current text in `Docs/Fork/STORE_IDENTITY.md`. Every sentence is written to be
+defensible against the tests in §7, and the final paragraph is load-bearing — it is what keeps the
+rest true.
+
+> A Wax store carries a signed identity in its file header. Before any table-of-contents byte, any
+> frame payload, any search-index byte is read, and before the file is modified in any way, a
+> pod-facing broker reads only the 8 KiB header region and verifies two signatures: a certificate
+> issued by the pod's provisioning authority, and a signature over that store's content root made
+> with the store's own writer key.
+>
+> Because the signature covers the content root, a valid identity cannot be moved onto different
+> content without possession of that store's writer key. Copying a certificate is not sufficient.
+>
+> A store that fails verification is closed without being read further and without being modified —
+> not truncated, not repaired, not flushed, not branded.
+>
+> Verification is mandatory. There is no flag, environment variable, or default by which a
+> pod-facing broker serves an unverified store.
+>
+> **This is authentication, not confidentiality, and not isolation between agents.** The store is
+> not encrypted: any process that can read the file can read its bytes without a broker. All fleet
+> agents run as one operating-system user, so the broker socket is reachable by any agent on this
+> machine. The boundary this establishes is between **stores** — a broker cannot be made to serve a
+> store that is not its own, and cannot be made to trust content its store's writer key did not
+> sign. It is not a boundary between agents on one host. Reciprocal process and filesystem
+> isolation remains the mechanism for that, and a per-pod operating-system user remains the only
+> mechanism that would make it real.
+
+---
+
+## Appendix — verification log
+
+Read at `cmux/phase2-store-identity` (`7faf8e6`), tree
+`~/claude-projects/spikes/wax/upstream`, on 2026-09-01.
+
+| # | Claim | Basis |
+|---|---|---|
+| 1 | Store fully opened before identity check | **verified** — `AgentBrokerService.swift:116-148` |
+| 2 | Default open is `repair: true` and truncates | **verified** — `Wax.swift:610-611`, `:800-804` |
+| 3 | Read-write session opened pre-check | **verified** — `MemoryOrchestrator.swift:454` |
+| 4 | FTS index copied to a temp file | **verified** — `FTS5SearchEngine.swift:52-64`, `:81-86` |
+| 5 | FTS table is contentful | **verified** — `FTS5Schema.swift:8` |
+| 6 | Temp index file gets no explicit mode | **verified** (absence of attributes at `FTS5SearchEngine.swift:59`) |
+| 7 | Same-UID readability of that temp file | **inferred** — code + documented fleet model; not measured live |
+| 8 | Rejection path flushes | **verified** — `AgentBrokerService.swift:142`, `MemoryOrchestrator.swift:2010-2044` |
+| 9 | Signature covers no content | **verified** — `StoreIdentity.swift:180-186` |
+| 10 | Admission is claim equality | **verified** — `StoreIdentityBinding.swift:44-55` |
+| 11 | Empty store is branded | **verified** — `StoreIdentityBinding.swift:29-38` |
+| 12 | Pod ids are signed and checked | **verified** — `StoreIdentity.swift:143-148` |
+| 13 | `merkleRoot` never computed | **verified by absence** — grep of `Sources/` + `Tests/` finds only `WaxTOC.swift` and one docs line |
+| 14 | MCP default role is `unrestricted` | **verified** — `main.swift` `var accessRole = …unrestricted.rawValue` |
+| 15 | All three identity options omitted ⇒ `nil` | **verified** — `main.swift`, `DaemonCommand.swift:101-104` |
+| 16 | `unrestricted` allows every tool | **verified** — `WaxMCPAccessPolicy.swift:63-70` |
+| 17 | `--direct-store` opens with no identity | **verified** — `BrokerForwardingCommands.swift:346-357`, `StoreOptions.swift:10-11` |
+| 18 | MCP never inspects `provenance` | **verified by absence** — grep of `WaxMCPTools.swift` |
+| 19 | Integrity chain is enforced on read | **verified** — `checksumMismatch` at `Wax.swift:2510, 2528, 2555, 2579, 2709, 2783, 2990, 2994, 3016, 3038` |
+| 20 | Header page is 4096 B, ~208 B used | **verified** — `Constants.swift:24`, `WaxHeaderPage.swift:5-19` |
+| 21 | `specVersion` equality is enforced both ways | **verified** — `WaxHeaderPage.swift:107-109`, `:216-219` |
+| 22 | Socket name already includes identity config | **verified** — `AgentBrokerProtocol.swift:456-461`. *Refutes my own hypothesis that a bound server could attach to an unbound daemon.* |
+| 23 | Socket name uses file **paths**, not digests | **verified** — same lines |
+| 24 | `accept()` discards peer credentials | **verified** — `DaemonCommand.swift:244` |
+| 25 | Broker socket dir is `drwx------` | **measured** — `ls -ld ~/.local/share/waxmcp/broker`, 2026-09-01 |
+| 26 | No `store adopt` / migration command exists | **verified** — `StoreIdentityCommand.swift:15` |
+| 27 | Zero production stores; 23 `.wax` files, all in disposable labs | **measured** — `find ~/claude-projects/spikes -name '*.wax'`; no `~/.claude-mux/profiles` match for `waxmcp`/`wax-mcp`/`WAX_BROKER_DIR` |
+| 28 | Writer lease is in-process only | **verified** — `Wax.swift:371-386` |
+| 29 | Repair never touches the header region | **verified** — `Wax.swift:786-804` truncates only past the footer/pending-payload end |
