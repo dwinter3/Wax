@@ -40,6 +40,7 @@ struct RememberCommand: AsyncParsableCommand {
         for (key, value) in metadata {
             meta[key] = value
         }
+        let captureDecision = CaptureAdmission.classify(content: trimmed, metadata: meta)
 
         if AgentBrokerPolicy.shouldUseBroker(store: store) {
             let response = try await AgentBrokerCLI.perform(
@@ -58,14 +59,24 @@ struct RememberCommand: AsyncParsableCommand {
             let frameCount = brokerInt(payload, "frameCount") ?? 0
             let pendingFrames = brokerInt(payload, "pendingFrames") ?? 0
             let framesAdded = brokerInt(payload, "framesAdded") ?? 0
+            let searchable = brokerBool(payload, "searchable") ?? false
             switch store.format {
             case .json:
-                printJSON([
+                var output: [String: Any] = [
                     "status": "ok",
                     "framesAdded": framesAdded,
                     "frameCount": frameCount,
                     "pendingFrames": pendingFrames,
-                ])
+                    "searchable": searchable,
+                ]
+                if CaptureAdmission.isEnabled {
+                    output["captureAdmission"] = captureDecision.verdict.rawValue
+                    output["capturePolicyVersion"] = CaptureAdmission.policyVersion
+                    if let reason = captureDecision.reason {
+                        output["captureReason"] = reason
+                    }
+                }
+                printJSON(output)
             case .text:
                 print("Remembered. \(framesAdded) frame(s) added (\(frameCount) total, \(pendingFrames) pending).")
             }
@@ -83,7 +94,7 @@ struct RememberCommand: AsyncParsableCommand {
             requireVector: store.requireVector
         ) { memory in
             let before = await memory.runtimeStats()
-            try await memory.remember(trimmed, metadata: meta)
+            let rememberResult = try await memory.remember(trimmed, metadata: meta)
 
             // CLI is single-shot: auto-flush so frames are immediately searchable via FTS.
             try await memory.flush()
@@ -95,12 +106,21 @@ struct RememberCommand: AsyncParsableCommand {
 
             switch store.format {
             case .json:
-                printJSON([
+                var output: [String: Any] = [
                     "status": "ok",
                     "framesAdded": added,
                     "frameCount": after.frameCount,
                     "pendingFrames": after.pendingFrames,
-                ])
+                    "searchable": rememberResult.searchable,
+                ]
+                if CaptureAdmission.isEnabled {
+                    output["captureAdmission"] = rememberResult.captureAdmission.rawValue
+                    output["capturePolicyVersion"] = rememberResult.capturePolicyVersion
+                    if let reason = rememberResult.captureReason {
+                        output["captureReason"] = reason
+                    }
+                }
+                printJSON(output)
             case .text:
                 print("Remembered. \(added) frame(s) added (\(after.frameCount) total, \(after.pendingFrames) pending).")
             }
